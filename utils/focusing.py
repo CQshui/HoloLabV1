@@ -142,38 +142,66 @@ class Focusing:
 
     def __init__(self, hologram, config, **kwargs):
 
+        a = time.time()
+
         self.focusing        = None
         self.focusing_z      = []   # 每个颗粒的聚焦深度位置
         self.focusing_xy     = []   # 每个颗粒的位置框坐标，嵌套列表[[x1,y1,x2,y2],
         self.focusing_each   = {}
 
+        _t = time.time()
         _reconstruction      = hologram.reconstruction
         _reconstruction_list = [_reconstruction[i] for i in _reconstruction.keys()]
+        print(f"[Focusing.init] reconstruction_list ({len(_reconstruction_list)} 层): {time.time()-_t:.3f}s")
+
+        # 提前读 method：stack_full（原分辨率）只给梯度/小波融合用，按需构建
+        _method = kwargs.get('method', config.focusing['method'])
+        # high_res：勾选=原分辨率 stack_full（默认）；不勾=下采样融合(提速)，末尾放大回原图
+        _high_res = config.reconstruction.get('high_res', True)
 
         # ★ 保留两份 stack：
-        #   - self.stack_full：原分辨率，给梯度法/小波法融合用
-        #   - self.stack     ：rcf_scale 下采样版，给 AI/RCF 用（保持原逻辑）
+        #   - self.stack_full：融合用（高分辨=原分辨率；低分辨=复用下采样 stack）
+        #   - self.stack     ：rcf_scale 下采样版，给 AI/RCF 用
         if len(_reconstruction_list) > 0:
             h_full, w_full = _reconstruction_list[0].shape[:2]
-            self._full_h, self._full_w = h_full, w_full  # 记住原图尺寸
+            self._full_h, self._full_w = h_full, w_full  # 记住原图尺寸（供融合末尾 resize）
 
-            # ★ 原分辨率 stack（融合用）
-            self.stack_full = np.stack(_reconstruction_list, axis=2).astype(np.float64) * 255
-
-            # ★ 下采样 stack（AI/RCF 用）
+            # ★ 下采样 stack（AI/RCF 用，低分辨模式下也供 stack_full 复用）—— 先建
+            _t = time.time()
             scale = config.focusing['rcf_scale']
             h_small, w_small = h_full // scale, w_full // scale
             _reconstruction_list_small = [
                 cv2.resize(img, (w_small, h_small), interpolation=cv2.INTER_LINEAR)
                 for img in _reconstruction_list
             ]
-            self.stack = np.stack(_reconstruction_list_small, axis=2).astype(np.float64) * 255
+            self.stack = np.stack(_reconstruction_list_small, axis=2).astype(np.float32) * 255
+            print(f"[Focusing.init] 下采样 stack ({h_small}x{w_small}x{len(_reconstruction_list)}, rcf_scale={scale}): {time.time()-_t:.3f}s")
+
+            # ★ stack_full —— 仅融合方法构建；method=AI/PCHIP 等跳过
+            if _method in ('Gradient', 'Wavelet', 'AI_Gradient', 'AI_Wavelet'):
+                if _high_res:
+                    _t = time.time()
+                    # 先逐图连续 cast 成 float32（连续读写，cache 友好），再 stack + 原地 ×255。
+                    # 数值与 np.stack(...).astype(float32)*255 完全等价（先 cast 后 ×255）。
+                    num = len(_reconstruction_list)
+                    _layers = [np.ascontiguousarray(img, dtype=np.float32) for img in _reconstruction_list]
+                    self.stack_full = np.stack(_layers, axis=2)
+                    self.stack_full *= 255
+                    del _layers
+                    print(f"[Focusing.init] stack_full ({h_full}x{w_full}x{num}, src_dtype={_reconstruction_list[0].dtype}): {time.time()-_t:.3f}s")
+                else:
+                    # 低分辨：复用下采样 stack，不建原分辨率（省 ~6s），融合末尾放大回原图
+                    self.stack_full = self.stack
+                    print(f"[Focusing.init] stack_full 复用下采样 stack ({h_small}x{w_small}x{len(_reconstruction_list)}, high_res=False)")
+            else:
+                self.stack_full = None
         else:
             self._full_h, self._full_w = None, None
             self.stack_full = None
             self.stack = None
 
-        self.method         = kwargs.get('method', config.focusing['method'])
+        _t = time.time()
+        self.method         = _method
         self.device         = torch.device(config.focusing['device'])
         self.gpu_id         = config.focusing['gpu_id']
         self.cpu_num        = config.focusing['cpu_num']        # cpu线程数
@@ -194,7 +222,9 @@ class Focusing:
 
             self.save_path      = config.save_and_load['data_save_path']
             self.image_name     = os.path.splitext(config.file_info['image_name'])[0]
+        print(f"[Focusing.init] config 读取: {time.time()-_t:.3f}s")
 
+        _t = time.time()
         if 'yoloModel' in kwargs:
             # 检查**kwargs中是否传入了yoloModel参数
             self.yoloModel  = kwargs['yoloModel']
@@ -230,10 +260,14 @@ class Focusing:
             # Wavelet / Gradient 等方法不需要模型
             self.yoloModel = None
             self.rcfModel = None
+        print(f"[Focusing.init] 模型加载/准备 (method={self.method}): {time.time()-_t:.3f}s")
 
         '''保留原始对象用于修改'''
         self._hologram      = hologram
         self._config        = config
+
+        b = time.time()
+        print(f"[Focusing.init] 总耗时: {b - a:.3f}s")
 
     # 执行函数，需要输入方法名称
     def run(self):
@@ -376,12 +410,12 @@ class Focusing:
         window_size = 5
         level = 3
 
-        coeffs_list = []
-        for i in range(num_images):
-            img = stack_small[:, :, i].copy().astype(np.float32)
-            min_size = 2 ** (level + 1)
-            pad_h = (min_size - (h_small % min_size)) % min_size
-            pad_w = (min_size - (w_small % min_size)) % min_size
+        # pad 量只依赖尺寸，提前算一次
+        min_size = 2 ** (level + 1)
+        pad_h = (min_size - (h_small % min_size)) % min_size
+        pad_w = (min_size - (w_small % min_size)) % min_size
+
+        def _dwt_one(img):
             padded = np.pad(img, ((0, pad_h), (0, pad_w)), mode='symmetric')
             current_img = padded
             coeffs = []
@@ -390,20 +424,23 @@ class Focusing:
                 coeffs.append((cH, cV, cD))
                 current_img = cA
             coeffs.append(current_img)
-            coeffs_list.append(coeffs)
+            return coeffs
 
-        # 低频融合
+        # ★ 逐图 DWT 用线程池并行（pywt.dwt2 释放 GIL）
+        imgs = [np.ascontiguousarray(stack_small[:, :, i], dtype=np.float32) for i in range(num_images)]
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, self.cpu_num)) as _ex:
+            coeffs_list = list(_ex.map(_dwt_one, imgs))
+
+        # 低频融合（★ uniform_filter 批量化：一次 (H,W,N) 沿前两轴滤波）
         cA_list = [c[-1] for c in coeffs_list]
         window_size_low = max(3, window_size // 2)
-        var_maps = []
-        for cA in cA_list:
-            local_mean = uniform_filter(cA, size=window_size_low, mode='mirror')
-            local_sq_mean = uniform_filter(cA ** 2, size=window_size_low, mode='mirror')
-            var = local_sq_mean - local_mean ** 2
-            var_maps.append(var)
-        var_stack = np.stack(var_maps, axis=-1)
+        cA_stack = np.stack(cA_list, axis=-1)  # (H_l, W_l, N)
+        local_mean = uniform_filter(cA_stack, size=(window_size_low, window_size_low, 1), mode='mirror')
+        local_sq_mean = uniform_filter(cA_stack ** 2, size=(window_size_low, window_size_low, 1), mode='mirror')
+        var_stack = local_sq_mean - local_mean ** 2
         max_indices = np.argmax(var_stack, axis=-1)
-        fused_cA = np.take_along_axis(np.stack(cA_list, axis=-1), max_indices[..., None], axis=-1).squeeze()
+        fused_cA = np.take_along_axis(cA_stack, max_indices[..., None], axis=-1).squeeze()
         fused_coeffs = [fused_cA]
 
         # 高频融合
@@ -411,9 +448,8 @@ class Focusing:
             if w_size == 1:
                 max_indices = np.argmax(np.abs(stack), axis=-1)
                 return np.take_along_axis(stack, max_indices[..., None], axis=-1).squeeze()
-            energy = np.zeros_like(stack, dtype=np.float32)
-            for n in range(stack.shape[-1]):
-                energy[..., n] = uniform_filter(np.abs(stack[..., n]), size=w_size, mode='mirror') * (w_size ** 2)
+            # ★ uniform_filter 批量化：一次 (H,W,N) 沿前两轴滤波
+            energy = uniform_filter(np.abs(stack), size=(w_size, w_size, 1), mode='mirror') * (w_size ** 2)
             max_indices = np.argmax(energy, axis=-1)
             return np.take_along_axis(stack, max_indices[..., None], axis=-1).squeeze()
 
@@ -440,6 +476,10 @@ class Focusing:
             reconstructed = cv2.resize(reconstructed, (w_full, h_full),
                                        interpolation=cv2.INTER_LINEAR)
 
+        # ★ 放大回原分辨率（high_res=False 时 stack_full 是下采样，融合输出需放大）
+        if reconstructed.shape[:2] != (self._full_h, self._full_w):
+            reconstructed = cv2.resize(reconstructed, (self._full_w, self._full_h),
+                                       interpolation=cv2.INTER_LINEAR)
         self.focusing = np.clip(reconstructed, 0, 255).astype(np.uint8)
         return self.focusing
 
@@ -513,6 +553,10 @@ class Focusing:
             result = cv2.resize(result, (w_full, h_full),
                                 interpolation=cv2.INTER_LINEAR)
 
+        # ★ 放大回原分辨率（high_res=False 时 stack_full 是下采样，融合输出需放大）
+        if result.shape[:2] != (self._full_h, self._full_w):
+            result = cv2.resize(result, (self._full_w, self._full_h),
+                                interpolation=cv2.INTER_LINEAR)
         self.focusing = np.clip(result, 0, 255).astype(np.uint8)
         return self.focusing
 
@@ -581,21 +625,20 @@ class Focusing:
         var_stack = np.dstack(var_maps)
         max_indices = np.argmax(var_stack, axis=2)
 
-        fused = np.zeros((h_full, w_full), dtype=np.float32)
-
         if (h_small, w_small) == (h_full, w_full):
-            # 原分辨率：直接按 mask 取像素
-            for n in range(num_images):
-                mask = (max_indices == n)
-                fused[mask] = images[n][mask]
+            # ★ 原分辨率：零循环按 mask 一次取像素
+            img_stack = np.stack(images, axis=-1)  # (H, W, N)
+            fused = np.take_along_axis(img_stack, max_indices[..., None], axis=-1).squeeze(-1)
         else:
-            # ★ 低分辨率 mask 最近邻放大到原分辨率，然后从原分辨率 stack 取像素
+            # ★ 低分辨率 mask 最近邻放大到原分辨率，然后从原分辨率 stack 一次取像素
             mask_full = cv2.resize(max_indices.astype(np.uint8), (w_full, h_full),
                                    interpolation=cv2.INTER_NEAREST).astype(np.int32)
-            for n in range(num_images):
-                mask = (mask_full == n)
-                fused[mask] = self.stack_full[:, :, n][mask]
+            fused = np.take_along_axis(self.stack_full, mask_full[..., None], axis=-1).squeeze(-1)
 
+        # ★ 放大回原分辨率（high_res=False 时 stack_full 是下采样，融合输出需放大）
+        if fused.shape[:2] != (self._full_h, self._full_w):
+            fused = cv2.resize(fused, (self._full_w, self._full_h),
+                               interpolation=cv2.INTER_LINEAR)
         self.focusing = np.clip(fused, 0, 255).astype(np.uint8)
         return self.focusing
 
@@ -630,23 +673,27 @@ class Focusing:
         var_stack = torch.stack(var_maps, dim=-1)
         max_indices = torch.argmax(var_stack, dim=-1).squeeze(0)  # (H_s, W_s)
 
-        fused_cpu = np.zeros((h_full, w_full), dtype=np.float32)
+        # ★ 融合搬上 GPU：stack_full -> (1,N,H,W)，按 max_indices 用 gather 一次取像素
+        stack_t = torch.from_numpy(np.ascontiguousarray(self.stack_full)).to(device).permute(2, 0, 1).unsqueeze(0)  # (1,N,H,W)
 
         if (h_small, w_small) == (h_full, w_full):
-            max_idx_np = max_indices.cpu().numpy()
-            for n in range(num_images):
-                mask = (max_idx_np == n)
-                fused_cpu[mask] = self.stack_full[:, :, n][mask]
+            idx_full = max_indices  # (H,W) long, on GPU
         else:
-            # ★ mask 最近邻放大，取像素仍走 CPU + stack_full，避免显存爆
-            mask_full = cv2.resize(max_indices.cpu().numpy().astype(np.uint8),
-                                   (w_full, h_full),
-                                   interpolation=cv2.INTER_NEAREST).astype(np.int32)
-            for n in range(num_images):
-                mask = (mask_full == n)
-                fused_cpu[mask] = self.stack_full[:, :, n][mask]
+            # mask 最近邻放大到原分辨率（等价 INTER_NEAREST）
+            idx_full = F.interpolate(
+                max_indices.unsqueeze(0).unsqueeze(0).float(),
+                size=(h_full, w_full), mode='nearest'
+            ).long().squeeze(0).squeeze(0)  # (H_full, W_full)
 
-        self.focusing = np.clip(fused_cpu, 0, 255).astype(np.uint8)
+        idx = idx_full.reshape(1, 1, h_full, w_full)                   # (1,1,H,W)
+        fused = torch.gather(stack_t, 1, idx).squeeze(0).squeeze(0)    # (H,W)
+
+        # ★ 放大回原分辨率（high_res=False 时 stack_full 是下采样，融合输出需放大）
+        _out = fused.cpu().numpy()
+        if _out.shape[:2] != (self._full_h, self._full_w):
+            _out = cv2.resize(_out, (self._full_w, self._full_h),
+                              interpolation=cv2.INTER_LINEAR)
+        self.focusing = np.clip(_out, 0, 255).astype(np.uint8)
         return self.focusing
 
     def AutoFocusing_Gradient_Variance_AI_CPU(self):
@@ -814,6 +861,8 @@ class Focusing:
             # 保存显示
             # cv2.imwrite(os.path.join(r'F:\dongjiayao\Data\HoloLab_testData\autofocus\ai_output', "{}.jpg".format(i)), img_tmp)
         f = time.time()
+        print('追踪', d - c,
+              '预测', f - e)
         if get_position:
             return focused_particles, positions
         else:
@@ -1154,7 +1203,7 @@ def batch_Focusing_with_bar(config):
         # 不从hologram类中读取，而是在这里外部赋值
         stack_list = [reconstruction[i] for i in reconstruction.keys()]
         # ★ 原分辨率 stack（融合用）
-        stack_arr = np.stack(stack_list, axis=2).astype(np.float64)
+        stack_arr = np.stack(stack_list, axis=2).astype(np.float32)
         Focus.stack_full = stack_arr
         # ★ rcf_scale 下采样 stack（AI/RCF 用）
         scale = config.focusing['rcf_scale']

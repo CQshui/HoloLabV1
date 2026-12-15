@@ -3,6 +3,9 @@ import os
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"  # 由 config.focusing['gpu_id'] 运行时覆盖
 
+# segmentation模型导入时会尝试联网下载模型，这里否决
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 from config import HoloConfig
 from hologram import Hologram
 from utils.open_image import OpenImage
@@ -366,6 +369,7 @@ class Holo_Processor(QObject):
 
         # 单张图像：一键处理所有操作
         elif action_key == "all_in_one":
+            self.image_ready.emit("Timer", None, "start")  # 单张图整体计时开始（不在每步骤归零）
             if self.config.operation_options['run_open_image']:
                 self.run("open_image")
             if self.config.operation_options['run_preprocessing']:
@@ -388,6 +392,7 @@ class Holo_Processor(QObject):
                 self.run("phase")
             if self.config.operation_options['run_data_summary']:
                 self.run("data_summary")
+            self.image_ready.emit("Timer", None, "done")   # 单张图整体计时结束，显示总耗时
         # 单张图像：直接提取当前 Hologram 类中的图像、数据显示到GUI
         elif action_key == "refresh_image":
             '''Hologram Raw'''
@@ -1546,6 +1551,8 @@ class MainWindow(QMainWindow):
 
         self.param_changed.connect(self.log_on_param_changed)
         self._operation_seconds = 0     # 用于计时器累加
+        self._in_all_in_one = False    # all_in_one 一键流程整体计时标志（中间步骤不归零、不停止）
+        self._step_start_seconds = 0.0 # 步骤起点（_operation_seconds 快照），用于日志打印每步耗时
 
     def init_ui(self):
         ''''''
@@ -2474,6 +2481,11 @@ class MainWindow(QMainWindow):
             "reconstruction.z_start": {"type": "input", "value": str(conf.get("z_start", "0.0")), "name": "Z Start (mm)"},
             "reconstruction.z_end": {"type": "input", "value": str(conf.get("z_end", "10.0")), "name": "Z End (mm)"},
             "reconstruction.z_step": {"type": "input", "value": str(conf.get("z_step", "1.0")), "name": "Z Step (mm)"},
+            "reconstruction.high_res": {
+                "type": "checkbox",
+                "value": conf.get("high_res", True),
+                "name": "High-Res Reconstruction"
+            },
             "line1": {"type": "line"},
             "reconstruction.cpu_num": {"type": "input", "value": str(conf.get("cpu_num", "1")), "name": "CPU Num"},
             "reconstruction.gpu_num": {"type": "input", "value": str(conf.get("gpu_num", "1")), "name": "GPU Num"},
@@ -3481,16 +3493,38 @@ class MainWindow(QMainWindow):
             return
 
         '''Case 2. 单张图像'''
+        # all_in_one 一键流程的整体计时控制：开始/结束各发一次 "Timer"，
+        # 中间各步骤的 image_ready 在 _in_all_in_one=True 时不归零、不停止，timer 持续累计
+        if operation_name == "Timer":
+            if status == "start":
+                self._in_all_in_one = True
+                self._start_operation_timer()
+                self._step_start_seconds = self._operation_seconds  # 归零后为 0，作为第一步起点
+            elif status == "done":
+                self._in_all_in_one = False
+                self._finish_operation_timer()
+            return
+
         self._update_image_log(status)
 
         if image is None:
             return
 
         if isinstance(image, dict) and not image:
-            self._start_operation_timer()
+            self._step_start_seconds = self._operation_seconds  # 步骤起点快照，用于日志打印每步耗时
+            if not self._in_all_in_one:
+                self._start_operation_timer()
             return
 
-        self._finish_operation_timer()
+        # 有效图 → 步骤结束
+        if not self._in_all_in_one:
+            self._finish_operation_timer()   # 单步骤模式：停止并显示该步骤耗时（日志打印 Time usage）
+        else:
+            # all_in_one 中间步骤：右下角继续累计总时间，日志细化打印本步骤耗时
+            step_elapsed = self._operation_seconds - self._step_start_seconds
+            self.log_output.append(
+                f'<span style="color:#777777;">[Step] {operation_name}: {step_elapsed:.2f} s</span>')
+            self._step_start_seconds = self._operation_seconds  # 更新到本步结束，作为下一步起点
         self._update_image_viewer(operation_name, image)
     def _update_image_log(self, status: str, color = '#4caf50'):
         # msg_html = f'[Operation] {status}'

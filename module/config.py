@@ -137,7 +137,8 @@ class HoloConfig:
         'gpu_num'       : 1,
         'z_start'       : -0.600,     # 实际需要 * unit_mm
         'z_end'         : 0.0,     # 实际需要 * unit_mm
-        'z_step'        : 0.020     # 实际需要 * unit_mm
+        'z_step'        : 0.020,     # 实际需要 * unit_mm
+        'high_res'      : True     # 勾选=原分辨率 stack_full；不勾=下采样融合(提速)，末尾放大回原图
     })
 
     focusing_BackUP:        Dict[str, Any] = field(default_factory=lambda: {
