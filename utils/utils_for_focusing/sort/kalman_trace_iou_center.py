@@ -397,7 +397,7 @@ class Kalman_tracker:
         # 支持灰度 (H,W) 和多通道 (H,W,C)
         return image[top:bottom, left:right, ...]
 
-    def get_stacks(self, get_position=False):
+    def get_stacks(self, get_position=False, positions_only=False):
         stack_lst = []  # stack_lst为需要预测处理的图像，stack_ori_lst为展示的原图
         stack_ori_lst = []
         position_lst = []  # 用于存储颗粒的位置信息
@@ -419,25 +419,21 @@ class Kalman_tracker:
             image_num = self.image_stack.shape[-1]
 
         detect_image_np_time = 0
+        # ★ batch 推理：image_stack 路径一次 forward 所有层（省逐张前处理+前向）
+        if image_files is None and hasattr(self.yolo_model, 'detect_batch_np'):
+            all_results = self.yolo_model.detect_batch_np(self.image_stack, device=self.device)
+        else:
+            all_results = None
+
         for idx in range(image_num):
             if image_files is not None:
                 img_path = os.path.join(self.image_folder, image_files[idx])
                 frame = Image.open(img_path).convert("RGB")
-            else:
-                frame = self.image_stack[:, :, idx]  # 提取第 idx 个图像数据
-
-                # st1 = time.time()
-            # YOLOv8检测
-            # try:
                 result_img, results, inference_time = self.yolo_model.detect_image_np(frame, crop=False, count=False, draw=False, device=self.device)
-
-                # result_img_pil = Image.fromarray(frame, mode='L')
-                # imshow_np(frame, '检测结果')
-            # except:
-            #     results = ([], [], [])
-            #     ed1 = time.time()
-            #     delta_time = ed1 - st1
                 detect_image_np_time += inference_time
+            else:
+                frame = self.image_stack[:, :, idx]
+                results = all_results[idx]
 
             boxes_xywh, confidences, labels = results
 
@@ -488,6 +484,17 @@ class Kalman_tracker:
                         particle_ori_info[track_id] = [left_ori, right_ori, top_ori, bottom_ori]
 
         ed_track2 = time.time()
+
+        if positions_only:
+            position_lst = []
+            for i in particle_info:
+                left_ori, right_ori, top_ori, bottom_ori = particle_ori_info[i]
+                position_lst.append(
+                    (left_ori, top_ori, right_ori, bottom_ori)
+                )
+            if get_position:
+                return [], [], image_files, position_lst
+            return [], [], image_files
 
         # for info in particle_info:
         for i, info in particle_info.items():  # dict

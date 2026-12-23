@@ -1,6 +1,8 @@
 from common.constants import unit_cm, unit_mm, unit_um, unit_nm
 from dataclasses import dataclass, field
 import json
+import copy
+import os
 import numpy as np
 from typing import Dict, Any
 
@@ -153,8 +155,16 @@ class HoloConfig:
     focusing:               Dict[str, Any] = field(default_factory=lambda: {
         'method'            : 'AI_Gradient',
         'method_list'       : ['AI', 'Wavelet', 'Gradient', 'AI_Wavelet', 'AI_Gradient'],
+        'score_method'      : 'Edge',
+        'score_method_list' : ['Edge', 'Eigen', 'GoG', 'ToG'],
+        'eigen_k_percent'   : 0.01,  # Eigen 指标丢弃的最大特征值比例
+        'gaussian_sigma'    : 1.0,   # GoG/ToG 高斯平滑 sigma
         'yolo_model_path'   : r'E:\Projects\HoloLabV1\models/focusing/yolo_detection.pth',
+        'edge_model'        : 'DLEP',
+        'edge_model_list'   : ['DLEP', 'RCF', 'MicroEdgeSmall'],
+        'dlep_model_path'   : r'E:\Projects\HoloLabV1\models/focusing/dlep.pth',
         'rcf_model_path'    : r'E:\Projects\HoloLabV1\models/focusing/rcf_edge_detection.pth',
+        'microedge_model_path': r'E:\Projects\HoloLabV1\models/focusing/micro_edge_small.pth',
         'rcf_scale'         : 8,  # rcf所处理图像的缩放倍率，图像原尺寸要/scale
         'min_particle_area' : 1600,  # AI+Wavelet/Gradient: bbox最小面积(px²)，小于此值的颗粒不贴入聚焦图
         'device'            : 'cuda',
@@ -171,8 +181,10 @@ class HoloConfig:
         'method_list'           : ['PCHIP', 'PCHIP_GPU'],
         'z_start'               : -1,       # PCHIP搜索范围下界（单位：mm）
         'z_end'                 : 1,        # PCHIP搜索范围上界（单位：mm）
-        'metric'                : 'variance', # 聚焦评价指标：variance, gradient, laplacian, tenengrad, energy, brenner
-        'metric_list'           : ['variance', 'gradient', 'laplacian', 'tenengrad', 'energy', 'brenner'],
+        'metric'                : 'Edge',   # 聚焦评分：Edge, Eigen, GoG, ToG
+        'metric_list'           : ['Edge', 'Eigen', 'GoG', 'ToG'],
+        'eigen_k_percent'       : 0.01,     # Eigen 指标丢弃的最大特征值比例
+        'gaussian_sigma'        : 1.0,      # GoG/ToG 高斯平滑 sigma
         'max_evals'             : 100,         # 最大重建评估次数
         'initial_points_factor' : 3.0,        # 初始采样点数因子（越大初始采样越多）
         'focus_field'           : 'amplitude', # 重建场送入RCF的形式：amplitude(振幅|O|) 或 sobolev_h1(复振幅梯度√((1-γ)|O|²+γ|∇O|²))
@@ -186,10 +198,14 @@ class HoloConfig:
         'initial_global_planes'     : 5,    # 初始全局平面数（YOLO+SORT 建立轨迹）
         'max_pchip_rounds'          : 50,    # PCHIP 迭代轮数
         'max_evals_per_particle'    : 50,   # 每个颗粒最大评估次数
+        'convergence_threshold'     : 1e-6, # 原 ParticlePeakFinder 的归一化收敛阈值
         'crop_margin'               : 20,   # 局部裁剪边距（像素）
+        'shape_bucketing'           : True, # 固定尺寸桶 + 启动预热（CUDA 下避免新形状首次推理卡顿）
         'focus_field'               : 'amplitude', # 重建场送入RCF的形式：amplitude 或 sobolev_h1
         'focus_field_list'          : ['amplitude', 'sobolev_h1'],
         'gamma'                     : 0.99,        # Sobolev H¹ 参数：0→纯|O|，1→纯|∇O|
+        'save_details'              : False,       # 保存每个颗粒各 z 的振幅图、RCF 边缘图及分数曲线
+        'save_details_path'         : r'E:\Projects\HoloLabV1\results\PCHIP_Details',
     })
 
 
@@ -363,9 +379,73 @@ class HoloConfig:
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
+
+            focus_loaded = data.get('focusing')
+            if isinstance(focus_loaded, dict) and 'edge_model' not in focus_loaded:
+                old_path = str(focus_loaded.get('rcf_model_path', '') or '')
+                base_name = os.path.basename(old_path).lower()
+                default_focus = HoloConfig().focusing
+                if 'dlep' in base_name or 'lite' in base_name:
+                    focus_loaded['edge_model'] = 'DLEP'
+                    focus_loaded['dlep_model_path'] = old_path
+                    focus_loaded['rcf_model_path'] = default_focus['rcf_model_path']
+                elif 'rcf' in base_name:
+                    focus_loaded['edge_model'] = 'RCF'
+                else:
+                    focus_loaded['edge_model'] = 'DLEP'
+                    focus_loaded.setdefault('dlep_model_path', old_path)
+
+            def _merge(default, loaded):
+                if not isinstance(default, dict) or not isinstance(loaded, dict):
+                    return copy.deepcopy(loaded)
+                merged = copy.deepcopy(default)
+                for key, value in loaded.items():
+                    if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+                        merged[key] = _merge(merged[key], value)
+                    else:
+                        merged[key] = copy.deepcopy(value)
+                return merged
+
             for key, value in data.items():
                 if hasattr(self, key):
-                    setattr(self, key, value)
+                    default_value = getattr(self, key)
+                    setattr(self, key, _merge(default_value, value))
+
+            # 旧配置可能保存了旧的评分字段；统一迁移到新的共享评分选项。
+            default_cfg = HoloConfig()
+            aliases = {
+                'edge': 'Edge', 'rcf': 'Edge', 'dlep': 'Edge',
+                'eigen': 'Eigen', 'eig': 'Eigen',
+                'gog': 'GoG', 'tog': 'ToG',
+            }
+            if isinstance(self.focusing, dict):
+                focus_score = aliases.get(
+                    str(self.focusing.get('score_method', 'Edge')).strip().lower(), 'Edge')
+                self.focusing['score_method'] = focus_score
+                self.focusing['score_method_list'] = list(
+                    default_cfg.focusing['score_method_list'])
+                # 旧版保存的配置里没有 MicroEdgeSmall，补全边缘模型列表并统一名称。
+                self.focusing['edge_model_list'] = list(
+                    default_cfg.focusing['edge_model_list'])
+                edge_text = str(self.focusing.get('edge_model', 'DLEP')).strip().lower()
+                edge_key = edge_text.replace('_', '').replace('-', '').replace(' ', '')
+                if edge_key in ('microedge', 'microedgesmall'):
+                    self.focusing['edge_model'] = 'MicroEdgeSmall'
+                elif edge_key == 'rcf':
+                    self.focusing['edge_model'] = 'RCF'
+                elif edge_key == 'dlep':
+                    self.focusing['edge_model'] = 'DLEP'
+                self.focusing.setdefault(
+                    'microedge_model_path',
+                    default_cfg.focusing['microedge_model_path'],
+                )
+
+            if isinstance(self.fast_focus, dict):
+                pchip_score = aliases.get(
+                    str(self.fast_focus.get('metric', 'Edge')).strip().lower(), 'Edge')
+                self.fast_focus['metric'] = pchip_score
+                self.fast_focus['metric_list'] = list(
+                    default_cfg.fast_focus['metric_list'])
             msg = f"Load Config from: {path}"
 
         except Exception as e:

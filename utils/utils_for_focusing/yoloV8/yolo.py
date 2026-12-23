@@ -383,6 +383,65 @@ class YOLO(object):
         # print('delta_time', delta_time)
         return image_np, (boxes_xywh, scores, labels), delta_time
 
+    def detect_batch_np(self, images_stack, device='cuda'):
+        """batch 推理：images_stack (H,W,N) numpy 灰度，一次 forward 所有层。
+        返回 list of (boxes_xywh, scores, labels)，每层一个（顺序对应 N）。
+        decode_box / non_max_suppression 均支持 batch（返回 list）。"""
+        if isinstance(images_stack, torch.Tensor):
+            stack_t = images_stack
+            target_device = torch.device(device)
+            if (
+                stack_t.device.type != target_device.type
+                or (
+                    target_device.index is not None
+                    and stack_t.device.index != target_device.index
+                )
+            ):
+                stack_t = stack_t.to(target_device)
+        else:
+            stack_t = torch.as_tensor(images_stack, device=device)
+        H0, W0 = int(stack_t.shape[0]), int(stack_t.shape[1])
+        Ht, Wt = self.input_shape
+
+        # [H,W,N] -> [N,1,H,W]. Resize grayscale first, then expand to 3
+        # channels: bit-identical to expanding first, but avoids ~3x full-res
+        # float32 conversion/copy.
+        stack_t = stack_t.permute(2, 0, 1).unsqueeze(1)
+        stack_t = stack_t.to(torch.float32).mul_(1.0 / 255.0)
+        scale = min(Wt / W0, Ht / H0)
+        new_w, new_h = int(W0 * scale), int(H0 * scale)
+        stack_t = F.interpolate(stack_t, size=(new_h, new_w), mode='bilinear', align_corners=False)
+        pad_w, pad_h = Wt - new_w, Ht - new_h
+        stack_t = F.pad(stack_t,
+                        [pad_w // 2, pad_w - pad_w // 2, pad_h // 2, pad_h - pad_h // 2],
+                        value=0.5)
+        stack_t = stack_t.expand(-1, 3, -1, -1).contiguous()
+
+        # forward batch + decode + NMS（均支持 batch，返回 list of N）
+        with torch.inference_mode():
+            preds = self.net(stack_t)
+            preds = self.bbox_util.decode_box(preds)
+            results = self.bbox_util.non_max_suppression(
+                preds, len(self.class_names), self.input_shape,
+                np.array([H0, W0]), True,
+                conf_thres=self.confidence, nms_thres=self.nms_iou)
+
+        out = []
+        for det in results:
+            if det is None:
+                out.append((np.zeros((0, 4)), np.zeros(0), np.zeros(0)))
+                continue
+            xyxy = det[:, :4]
+            scores = det[:, 4]
+            labels = det[:, 5].astype(int)
+            w = xyxy[:, 2] - xyxy[:, 0]
+            h = xyxy[:, 3] - xyxy[:, 1]
+            xc = xyxy[:, 0] + w / 2
+            yc = xyxy[:, 1] + h / 2
+            boxes_xywh = np.stack([xc, yc, w, h], axis=1)
+            out.append((boxes_xywh, scores, labels))
+        return out
+
     def get_FPS(self, image, test_interval):
         image_shape = np.array(np.shape(image)[0:2])
         '''

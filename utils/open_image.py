@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 
 from module.hologram import Hologram
 from module.config import HoloConfig
+from common.timing import timer_start, timer_print
 
 class OpenImage():
     def __init__(self, hologram, config, mode = 'Single Image'):
@@ -23,7 +24,7 @@ class OpenImage():
         self.config         = config
 
         self.holo_type      = self.config.file_info.get('holo_type', None)
-        self.holo_type_list = self.config.file_info.get('holo_type_list', None)
+        self.holo_type_list = self.config.file_info.get('holo_type_list') or ['Inline', 'Off-Axis']
         self.mode           = mode # self.config.file_info.get('read_mode', None)  # single or multi
 
         'single'
@@ -50,6 +51,7 @@ class OpenImage():
             self.image_name     = os.path.splitext(config.file_info['image_name'])[0]
 
     def run(self):
+        _t_total = timer_start()
         # OpenCV的cv2.imread()函数，当路径无效、读取错误时，不会抛出异常，而是静默返回 None，因此这里没用 try-except
 
         if self.mode =='Single Image':
@@ -59,7 +61,7 @@ class OpenImage():
                 return self.hologram_raw, self.hologram, self._image_loaded, self.status_msg
 
             self.hologram_raw = _imread(self.image_url, cv2.IMREAD_GRAYSCALE)
-            self.hologram     = _imread(self.image_url, cv2.IMREAD_GRAYSCALE)
+            self.hologram     = self.hologram_raw.copy()
 
             '''若格式问题，判断图像是否正确加载'''
             if self.hologram_raw is None:
@@ -72,11 +74,12 @@ class OpenImage():
             '''图像尺寸'''
             self.image_height, self.image_width = self.hologram_raw.shape
 
-            '''判断全息图像类型'''
-            find_peaks = self._holo_type_judgement()
-            self.holo_type = self.holo_type_list[1] if find_peaks else self.holo_type_list[0]
+            '''全息图像类型以界面配置为准；仅当配置缺失或非法时才自动判断'''
+            if self.holo_type not in self.holo_type_list:
+                find_peaks = self._holo_type_judgement()
+                self.holo_type = self.holo_type_list[1] if find_peaks else self.holo_type_list[0]
 
-            self.status_msg = f"Image opened (may be '{self.holo_type}'): {self.image_url}"
+            self.status_msg = f"Image opened (type: '{self.holo_type}'): {self.image_url}"
             # return self.hologram_raw, self.hologram, self._image_loaded, self.image_height, self.image_width, self.holo_type, self.status_msg
 
         else:
@@ -109,6 +112,7 @@ class OpenImage():
                 self.status_msg          = f"{len(self.files_urls)} images found in {self.images_path}"
 
         self.modify_hologram_and_config()
+        timer_print("open_image", "total", _t_total)
 
     def modify_hologram_and_config(self):
         if self.mode == 'Single Image':
@@ -130,6 +134,12 @@ class OpenImage():
     def _holo_type_judgement(self):
 
         img = self.hologram_raw
+        # 降采样到 ~1024 长边再做 FFT（类型判断只需频谱有无非中心峰值，低分辨率足够；
+        # 原全尺寸 complex128 FFT 约 1s，降采样后 ~30ms）
+        h0, w0 = img.shape
+        scale = max(1, max(h0, w0) // 1024)
+        if scale > 1:
+            img = cv2.resize(img, (w0 // scale, h0 // scale), interpolation=cv2.INTER_AREA)
         # 计算傅里叶变换
         dft = np.fft.fft2(img)
         dft_shift = np.fft.fftshift(dft)  # 频谱中心化

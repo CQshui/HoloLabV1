@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from common.timing import timer_start, timer_print
 
 try:
     import torch
@@ -247,6 +248,8 @@ class Identification:
         self.identification_judge   = True
 
     def run(self):
+        _t_total = timer_start()
+        _t = timer_start()
         if   self.method == 'onlyholo':
             # 调用处理方法，该方法内部会设置 identification_judge
             self.Identification_onlyholo()
@@ -259,9 +262,15 @@ class Identification:
             # 如果方法名不匹配，直接标记为错误
             self.identification_judge = False
             print(f"警告：未知的识别方法 '{self.method}'。")
+        timer_print("identification", "process", _t)
 
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("identification", "update", _t)
+        _t = timer_start()
         self.save_to_file()
+        timer_print("identification", "save", _t)
+        timer_print("identification", "total", _t_total)
 
     def modify_hologram_and_config(self):
         """
@@ -313,6 +322,7 @@ class Identification:
         - 任何处理错误都会将 self.identification_judge 置为 False 并停止该方法。
         """
         try:
+            _t_model = timer_start()
             # 1. 模型初始化
             model_path = osp.join(self.model_path, self.model_name)
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -331,6 +341,7 @@ class Identification:
 
             # 1.3 获取单通道图像预处理方法
             self.transforms = get_torch_transforms_1channel(img_size=224)['val']
+            timer_print("identification", "model_load_holo", _t_model)
 
             # 2. 检查输入数据
             total = len(self.image_dict)
@@ -340,6 +351,7 @@ class Identification:
                 return  # 提前退出
 
             # 3. 批量处理全息图像
+            _t_infer = timer_start()
             for filename, img_array in self.image_dict.items():
                 try:
                     # 3.1 数据验证（确保是2D numpy array）
@@ -377,6 +389,7 @@ class Identification:
                 except Exception as e:
                     print(f"处理 {filename} 时发生内部错误: {str(e)}。跳过此文件。")
                     self.identification_judge = False  # 标记整体失败
+            timer_print("identification", "infer_holo", _t_infer)
 
         except Exception as e:
             # 捕获 Identification_onlyholo 方法中的任何全局错误（例如模型加载失败）
@@ -399,6 +412,7 @@ class Identification:
         - 任何处理错误都会将 self.identification_judge 置为 False 并停止该方法。
         """
         try:
+            _t_model = timer_start()
             # 1. 模型初始化
             model_path = osp.join(self.model_path, self.model_name)
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -417,6 +431,7 @@ class Identification:
 
             # 1.3 获取三通道图像预处理方法
             self.transforms = get_torch_transforms_3channel(img_size=224)['val']
+            timer_print("identification", "model_load_polar", _t_model)
 
             # 2. 检查输入数据
             total_amp = len(self.image_dict)
@@ -430,6 +445,7 @@ class Identification:
 
 
             # 3. 批量处理偏振图像
+            _t_infer = timer_start()
             for filename, amp_array in self.image_dict.items():
                 try:
                     # 3.1 从内存获取三通道数据
@@ -472,6 +488,7 @@ class Identification:
                     print(f"处理 {filename} 时发生内部错误: {str(e)}。跳过此文件。")
                     self.identification_judge = False  # 标记整体失败
                     continue  # 跳过当前文件
+            timer_print("identification", "infer_polar", _t_infer)
 
         except Exception as e:
             # 捕获 Identification_polarization 方法中的任何全局错误（例如模型加载失败）

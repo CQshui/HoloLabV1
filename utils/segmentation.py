@@ -5,6 +5,7 @@ from common.constants import unit_cm, unit_mm, unit_um, unit_nm
 import os
 import cv2
 import numpy as np
+from common.timing import timer_start, timer_print
 
 try:
     import torch
@@ -147,6 +148,8 @@ class Segmentation:
 
     def run(self):
         """根据方法名称执行不同函数"""
+        _t_total = timer_start()
+        _t = timer_start()
         if   self.method == 'Global_Threshold':
             self.segmentation_global_threshold()
 
@@ -156,7 +159,9 @@ class Segmentation:
         elif self.method == 'Deep_Learning':
             if not self.model_path or not os.path.exists(self.model_path):
                 raise ValueError("模型路径无效: {self.model_path}")
+            _t_model = timer_start()
             self.model_manager = create_model(self.model_path, self.device)
+            timer_print("segmentation", "model_load", _t_model)
 
             if   self.device == 'cpu':
                 self.segmentation_deep_learning_cpu()
@@ -166,9 +171,15 @@ class Segmentation:
         else:
             hologram.status_msg = f"不支持的分割方法: {self.method}"
             raise NotImplementedError(f"不支持的分割方法: {self.method}")
+        timer_print("segmentation", "process", _t)
 
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("segmentation", "update", _t)
+        _t = timer_start()
         self.save_to_file()
+        timer_print("segmentation", "save", _t)
+        timer_print("segmentation", "total", _t_total)
 
     def modify_hologram_and_config(self):
 

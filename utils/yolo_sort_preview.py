@@ -11,6 +11,7 @@ from typing import Dict, List, Tuple
 
 from utils.utils_for_focusing.sort.kalman_trace_iou_center import Sort
 from utils.utils_for_focusing.yoloV8.yolo import YOLO
+from common.timing import timer_start, timer_print
 
 
 # 颜色池: 不同 track_id 分配不同颜色 (BGR)
@@ -63,6 +64,7 @@ def run_yolo_sort_preview(
     z_list = sorted(plane_images.keys())
     if not z_list:
         raise ValueError("plane_images 为空")
+    _t_total = timer_start()
 
     # 保存原始置信度，结束后恢复
     original_conf = yolo_model.confidence
@@ -70,6 +72,7 @@ def run_yolo_sort_preview(
 
     try:
         # 1. 一次性准备缩放图像：归一到 uint8 → 按 rcf_scale 缩小 → 灰度转 BGR
+        _t = timer_start()
         image_stack_list = []        # 用于可视化绘框
         plane_images_scaled = {}     # 用于 YOLO 检测
         for z in z_list:
@@ -81,13 +84,17 @@ def run_yolo_sort_preview(
             if img_small.ndim == 2:
                 img_small = cv2.cvtColor(img_small, cv2.COLOR_GRAY2BGR)
             image_stack_list.append(img_small)
+        timer_print("yolo_sort", "prepare_scaled", _t)
 
         # 2. 逐平面运行 YOLO+SORT
+        _t = timer_start()
         per_plane_detections, track_id_to_bbox_history = _collect_per_plane_detections(
             yolo_model, device, plane_images_scaled, z_list
         )
+        timer_print("yolo_sort", "detect_sort", _t)
 
         # 3. 生成网格图
+        _t = timer_start()
         grid_image = _build_detection_grid(
             image_stack_list, z_list, per_plane_detections, max_planes_per_grid
         )
@@ -99,10 +106,12 @@ def run_yolo_sort_preview(
 
         # 5. 整理颗粒信息
         particles_info = _build_particles_info(track_id_to_bbox_history)
+        timer_print("yolo_sort", "visualize", _t)
 
     finally:
         yolo_model.confidence = original_conf
 
+    timer_print("yolo_sort", "total", _t_total)
     return {
         'grid_image': grid_image,
         'trajectory_image': trajectory_image,

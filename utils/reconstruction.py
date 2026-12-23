@@ -6,6 +6,7 @@ import os
 import cv2
 import numpy as np
 from numpy.fft import fftshift, fft2, ifft2, ifftshift
+from common.timing import timer_start, timer_print
 
 from functools import partial
 import multiprocessing
@@ -436,20 +437,28 @@ class Reconstruction():
 
         # 每一个截面的图像，保存成list
         self.reconstruction_list = []
+        self._reconstruction_uint8 = False
 
         '''最后返回给前端，每一个截面的图像，为了便于前端展示，弄成字典形式，key为z，value为图像'''
         self.reconstruction_dict = {}
 
     def run(self):
+        _t_total = timer_start()
+
+        _t = timer_start()
         if self.method == 'Angular_CPU':
             self.Reconstruction_Angular_Spectrum_CPU()
         elif self.method == 'Angular_GPU':
             self.Reconstruction_Angular_Spectrum_GPU()
         else:
             self.Reconstruction_Example()
+        timer_print("reconstruction", "propagate", _t)
 
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("reconstruction", "normalize_resize", _t)
         # self.save_to_file()
+        timer_print("reconstruction", "total", _t_total)
 
     def modify_hologram_and_config(self):
         # 判断z的量级
@@ -464,13 +473,19 @@ class Reconstruction():
         # 将小尺寸重建结果 resize 回全尺寸，保证下游代码兼容
         full_size = (self._N_full, self._M_full)
         for z, image in zip(self.z_list, self.reconstruction_list):
-            abs_v = np.abs(image)
-            if abs_v.max() > abs_v.min():
-                normalized = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
+            if self._reconstruction_uint8:
+                if image.shape[1] != full_size[0] or image.shape[0] != full_size[1]:
+                    img_full = cv2.resize(image, full_size, interpolation=cv2.INTER_LINEAR)
+                else:
+                    img_full = image
             else:
-                normalized = abs_v
-            img_uint8 = (normalized * 255).astype(np.uint8)
-            img_full = cv2.resize(img_uint8, full_size, interpolation=cv2.INTER_LINEAR)
+                abs_v = np.abs(image)
+                if abs_v.max() > abs_v.min():
+                    normalized = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
+                else:
+                    normalized = abs_v
+                img_uint8 = (normalized * 255).astype(np.uint8)
+                img_full = cv2.resize(img_uint8, full_size, interpolation=cv2.INTER_LINEAR)
             key_z = f"Z {z / unit:.3f} {unit_str}"
             self.reconstruction_dict[key_z] = img_full
 
@@ -550,12 +565,11 @@ class Reconstruction():
 
     def Reconstruction_Angular_Spectrum_GPU(self):
         """GPU 加速的多截面重建（PyTorch 向量化版本）"""
+        _t_prepare = timer_start()
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-        spectrum_t = torch.tensor(self.spectrum_cropped, device=device, dtype=torch.complex64)
-        self.current = torch.fft.ifft2(torch.fft.ifftshift(spectrum_t))
-
-        height, width = self.current.shape
+        spectrum_t = torch.as_tensor(self.spectrum_cropped, device=device, dtype=torch.complex64)
+        height, width = spectrum_t.shape
 
         # 生成空间频率网格（使用缩放后的像素尺寸）
         fx = torch.fft.fftfreq(width, d=self.pixel_size_scaled, device=device)
@@ -572,31 +586,43 @@ class Reconstruction():
                            int((self.z_end - self.z_start) / self.z_step) + 1,
                            device=device, dtype=torch.float32)  # (Z,)
 
-        z_reshaped = z[:, None, None]  # (Z, 1, 1)
+        # 原实现先 ifft2 再 fft2，二者严格抵消；直接转到频域可省两次全尺寸 FFT
+        U1 = torch.fft.ifftshift(spectrum_t)  # (H, W)
+        timer_print("reconstruction", "gpu_prepare_fft", _t_prepare)
 
-        # 传递函数：所有 z 一次计算 → (Z, H, W)
-        phi = (2 * torch.pi / self.wavelength) * z_reshaped * sqrt_term
-        H = torch.exp(1j * phi) * mask  # (Z, H, W)
+        _t_batch = timer_start()
+        # 逐平面传播：显存占用仅单帧；|ifft2(X)| = |fft2(conj(X))| / N，
+        # 复用频谱步骤已缓存的同尺寸 forward FFT 计划，避免 batched ifft 首次建计划开销
+        phase_base = (2 * torch.pi / self.wavelength) * sqrt_term
+        ones = torch.ones_like(sqrt_term)
+        inv_n = 1.0 / float(height * width)
+        reconstruction_list = []
+        for z_value in z:
+            phi = z_value * phase_base
+            H = torch.polar(ones, phi) * mask
 
-        # FFT 一次
-        U1 = torch.fft.fft2(self.current)  # (H, W)
+            U2 = U1 * H
 
-        # 批量传播
-        U2 = U1 * H  # (Z, H, W)
+            # 动态范围控制（取每个平面的最大值）
+            max_val = torch.amax(torch.abs(U2))
+            U2 = U2 / torch.clamp(max_val / 1e3, min=1.0)
 
-        # 动态范围控制（取每个平面的最大值）
-        max_vals = torch.amax(torch.abs(U2), dim=(1, 2))  # (Z,)
-        scale_mask = max_vals > 1e3
-        U2[scale_mask] = U2[scale_mask] / (max_vals[scale_mask, None, None] / 1e3)
+            recon = torch.abs(torch.fft.fft2(torch.conj(U2))) * inv_n
+            max_per_plane = torch.amax(recon)
+            recon = recon / (max_per_plane + 1e-7)
 
-        # 批量 IFFT
-        recon = torch.abs(torch.fft.ifft2(U2))  # (Z, H, W)
+            # 在 GPU 上完成归一化与 uint8 转换，只回传 uint8 图像
+            min_per_plane = torch.amin(recon)
+            max_per_plane = torch.amax(recon)
+            span = max_per_plane - min_per_plane
+            safe_span = torch.where(span > 0, span, torch.ones_like(span))
+            normalized = torch.where(span > 0, (recon - min_per_plane) / safe_span, recon)
+            img_uint8 = torch.clamp(normalized * 255.0, 0.0, 255.0).to(torch.uint8)
+            reconstruction_list.append(img_uint8.cpu().numpy())
 
-        # 归一化 + 转 numpy
-        max_per_plane = torch.amax(recon, dim=(1, 2), keepdim=True)  # (Z, 1, 1)
-        recon = (recon / (max_per_plane + 1e-7)).cpu().numpy()
-
-        self.reconstruction_list = [recon[i] for i in range(recon.shape[0])]
+        self.reconstruction_list = reconstruction_list
+        self._reconstruction_uint8 = True
+        timer_print("reconstruction", "gpu_plane_ifft_d2h", _t_batch)
 
         return None
 

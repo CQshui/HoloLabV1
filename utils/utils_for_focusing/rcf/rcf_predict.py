@@ -158,6 +158,9 @@ def calculate_entropy(image):
 #     return concentration
 
 
+_GRAY_LEVELS_F64 = np.arange(256, dtype=np.float64)
+
+
 def calculate_brightness_concentration(image):
     # 确保输入为NumPy数组
     if isinstance(image, torch.Tensor):
@@ -168,6 +171,20 @@ def calculate_brightness_concentration(image):
     # 确保为灰度图像
     if len(image.shape) == 3:  # 彩色图像
         image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    if image.dtype == np.uint8:
+        counts = np.bincount(image.ravel(), minlength=256).astype(np.float64)
+        counts[0] = 0.0
+        count = counts.sum()
+        if count == 0:
+            return 0
+        if count <= 1:
+            return float('nan')
+        mean = (counts * _GRAY_LEVELS_F64).sum() / count
+        variance = (
+            counts * (_GRAY_LEVELS_F64 - mean) ** 2
+        ).sum() / (count - 1.0)
+        return float(variance)
 
     # 计算亮度总和与非零像素个数
     # total_brightness = image.sum()

@@ -27,6 +27,8 @@ class DilateConv(nn.Module):
 
 
 class RCF(nn.Module):
+    CUDA_GRAPH_SAFE = True
+
     def __init__(self, device):
         super(RCF, self).__init__()
         self.device = device
@@ -91,6 +93,18 @@ class RCF(nn.Module):
         # lr 0.001 0.002 decay 1 0
         self.score_final = nn.Conv2d(5, 1, 1)
 
+    def _get_deconv_weight(self, size, ref_tensor):
+        cache = self.__dict__.get("_deconv_weight_cache")
+        if cache is None:
+            cache = {}
+            self.__dict__["_deconv_weight_cache"] = cache
+        key = (size, ref_tensor.device)
+        weight = cache.get(key)
+        if weight is None:
+            weight = make_bilinear_weights(size, 1).to(ref_tensor.device)
+            cache[key] = weight
+        return weight
+
     def forward(self, x):
         # VGG
         img_H, img_W = int(x.shape[2]), int(x.shape[3])
@@ -136,10 +150,10 @@ class RCF(nn.Module):
         so4_out = self.score_dsn4(conv4_1_down + conv4_2_down + conv4_3_down)
         so5_out = self.score_dsn5(conv5_1_down + conv5_2_down + conv5_3_down)
         ## transpose and crop way
-        weight_deconv2 = make_bilinear_weights(4, 1).to(self.device)
-        weight_deconv3 = make_bilinear_weights(8, 1).to(self.device)
-        weight_deconv4 = make_bilinear_weights(16, 1).to(self.device)
-        weight_deconv5 = make_bilinear_weights(32, 1).to(self.device)
+        weight_deconv2 = self._get_deconv_weight(4, x)
+        weight_deconv3 = self._get_deconv_weight(8, x)
+        weight_deconv4 = self._get_deconv_weight(16, x)
+        weight_deconv5 = self._get_deconv_weight(32, x)
 
         upsample2 = torch.nn.functional.conv_transpose2d(so2_out, weight_deconv2, stride=2)
         upsample3 = torch.nn.functional.conv_transpose2d(so3_out, weight_deconv3, stride=4)
@@ -192,6 +206,77 @@ class RCF(nn.Module):
         results = [torch.sigmoid(r) * border_mask for r in results]  # 先激活再遮罩
 
         return results
+
+    def forward_last(self, x):
+        """Return only the fused output; mathematically identical to forward(x)[-1]."""
+        img_H, img_W = int(x.shape[2]), int(x.shape[3])
+        conv1_1 = self.relu(self.conv1_1(x))
+        conv1_2 = self.relu(self.conv1_2(conv1_1))
+        pool1 = self.maxpool(conv1_2)
+
+        conv2_1 = self.relu(self.conv2_1(pool1))
+        conv2_2 = self.relu(self.conv2_2(conv2_1))
+        pool2 = self.maxpool(conv2_2)
+
+        conv3_1 = self.relu(self.conv3_1(pool2))
+        conv3_2 = self.relu(self.conv3_2(conv3_1))
+        conv3_3 = self.relu(self.conv3_3(conv3_2))
+        pool3 = self.maxpool(conv3_3)
+
+        conv4_1 = self.relu(self.conv4_1(pool3))
+        conv4_2 = self.relu(self.conv4_2(conv4_1))
+        conv4_3 = self.relu(self.conv4_3(conv4_2))
+        pool4 = self.maxpool4(conv4_3)
+
+        conv5_1 = self.relu(self.conv5_1(pool4))
+        conv5_2 = self.relu(self.conv5_2(conv5_1))
+        conv5_3 = self.relu(self.conv5_3(conv5_2))
+
+        conv1_1_down = self.conv1_1_down(conv1_1)
+        conv1_2_down = self.conv1_2_down(conv1_2)
+        conv2_1_down = self.conv2_1_down(conv2_1)
+        conv2_2_down = self.conv2_2_down(conv2_2)
+        conv3_1_down = self.conv3_1_down(conv3_1)
+        conv3_2_down = self.conv3_2_down(conv3_2)
+        conv3_3_down = self.conv3_3_down(conv3_3)
+        conv4_1_down = self.conv4_1_down(conv4_1)
+        conv4_2_down = self.conv4_2_down(conv4_2)
+        conv4_3_down = self.conv4_3_down(conv4_3)
+        conv5_1_down = self.conv5_1_down(conv5_1)
+        conv5_2_down = self.conv5_2_down(conv5_2)
+        conv5_3_down = self.conv5_3_down(conv5_3)
+
+        so1_out = self.score_dsn1(conv1_1_down + conv1_2_down)
+        so2_out = self.score_dsn2(conv2_1_down + conv2_2_down)
+        so3_out = self.score_dsn3(conv3_1_down + conv3_2_down + conv3_3_down)
+        so4_out = self.score_dsn4(conv4_1_down + conv4_2_down + conv4_3_down)
+        so5_out = self.score_dsn5(conv5_1_down + conv5_2_down + conv5_3_down)
+
+        weight_deconv2 = self._get_deconv_weight(4, x)
+        weight_deconv3 = self._get_deconv_weight(8, x)
+        weight_deconv4 = self._get_deconv_weight(16, x)
+        weight_deconv5 = self._get_deconv_weight(32, x)
+
+        upsample2 = torch.nn.functional.conv_transpose2d(so2_out, weight_deconv2, stride=2)
+        upsample3 = torch.nn.functional.conv_transpose2d(so3_out, weight_deconv3, stride=4)
+        upsample4 = torch.nn.functional.conv_transpose2d(so4_out, weight_deconv4, stride=8)
+        upsample5 = torch.nn.functional.conv_transpose2d(so5_out, weight_deconv5, stride=8)
+
+        so1 = crop(so1_out, img_H, img_W)
+        so2 = crop(upsample2, img_H, img_W)
+        so3 = crop(upsample3, img_H, img_W)
+        so4 = crop(upsample4, img_H, img_W)
+        so5 = crop(upsample5, img_H, img_W)
+
+        border_mask = torch.ones((1, 1, img_H, img_W), device=self.device)
+        border_mask[:, :, :10, :] = 0
+        border_mask[:, :, -10:, :] = 0
+        border_mask[:, :, :, :10] = 0
+        border_mask[:, :, :, -10:] = 0
+
+        fusecat = torch.cat((so1, so2, so3, so4, so5), dim=1)
+        fuse = self.score_final(fusecat)
+        return torch.sigmoid(fuse) * border_mask
 
 
 def crop(variable, th, tw):

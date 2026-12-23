@@ -5,6 +5,7 @@ from common.constants import unit_cm, unit_mm, unit_um, unit_nm
 import os
 import cv2
 import numpy as np
+from common.timing import timer_start, timer_print
 
 '''
 1、输入：全息图：self.hologram
@@ -58,13 +59,18 @@ class PreProcessing():
         self.background_url     = os.path.join(self.background_folder, self.background_name)
 
     def run(self):
+        _t_total = timer_start()
         if self.method == 'Subtraction':
+            _t = timer_start()
             self.hologram = self.Background_Subtraction()
+            timer_print("preprocessing", "background_subtraction", _t)
+            _t = timer_start()
             self.hologram = self.spatial_filter_Gaussian()
+            timer_print("preprocessing", "gaussian_blur", _t)
 
         status_msg = 'Pre-processing successfully.'
 
-
+        timer_print("preprocessing", "total", _t_total)
         return  self.hologram, status_msg
 
     def Background_Subtraction(self):

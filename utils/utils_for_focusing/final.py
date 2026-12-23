@@ -172,24 +172,23 @@ def rcf_predict_V1(model, predict_loader, save_dir='', device='cuda'):
     best_index = None
     max_concentration = -np.inf
 
+    t_fwd = 0.0; t_post = 0.0; n_imgs = 0
     # 批量处理所有图像
     for batch_idx, batch_data in enumerate(predict_loader):
         # 解包批数据（图像+原始图像）
         images, images_origin = batch_data
         images = images.to(device)
 
-        st = time.time()
-
         # 批量预测
+        _t = time.time()
         with torch.no_grad():
             results = model(images)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t_fwd += time.time() - _t
 
-        ed = time.time()
-        # g = torch.cuda.CUDAGraph()
-        # with torch.cuda.graph(g):
-        #     results = model(images)
-
-        # 处理批量结果
+        # 处理批量结果（D2H + PIL + concentration，逐张）
+        _t = time.time()
         for i in range(len(images)):
             result = torch.squeeze(results[-1][i]).cpu().numpy()
             result_pil = Image.fromarray((result * 255).astype(np.uint8))
@@ -199,22 +198,15 @@ def rcf_predict_V1(model, predict_loader, save_dir='', device='cuda'):
             concentration = calculate_brightness_concentration(np.array(result_pil))
             concentrations.append(concentration)
 
-            # 边缘检测图像保存
-            # tmp_pth = os.path.join(r'E:\Projects\HoloLabV1\tmp', str(time.time()))
-            # os.mkdir(tmp_pth)
-            # result_pil.save(os.path.join(tmp_pth, "edge_{:3f}.jpg".format(concentration)))
-            # img_ori_tmp = torch.squeeze(images_origin[i].squeeze()).cpu().numpy()
-            # cv2.imwrite(os.path.join(tmp_pth, "image.jpg"), img_ori_tmp)
-
             # 更新最佳聚焦图像
             if concentration > max_concentration:
                 max_concentration = concentration
-                # best_focus_image = images_origin[i].cpu().numpy()  # 使用原始图像
                 best_focus_image = images_origin[i] # 使用原始图像
                 best_index = i
+        t_post += time.time() - _t
+        n_imgs += len(images)
 
-        ed = time.time()
-
+    print(f'  rcf_predict_V1: forward {t_fwd:.3f}s | D2H+PIL+concentration {t_post:.3f}s ({n_imgs} 帧)')
     return best_focus_image, best_index
 
 

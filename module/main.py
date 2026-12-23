@@ -68,18 +68,21 @@ import os
 import glob
 import warnings
 import time
+import traceback
 import numpy as np
 import torch
 
 # 屏蔽 PyTorch .grad 访问非叶节点的警告（RCF 模型触发）
 warnings.filterwarnings('ignore', message='.*grad attribute.*')
 from common.constants import unit_cm, unit_mm, unit_um, unit_nm
+from common.timing import timer_start, timer_print
 from PIL import Image
 from typing import Union
 
 class Holo_Processor(QObject):
     image_ready         = pyqtSignal(str, object, str)  # (步骤名称, 图像, 提示)
     save_load_operation = pyqtSignal(str, str)          # (步骤名称, 信息)
+    preload_message     = pyqtSignal(str)
 
     def __init__(self, config: HoloConfig):
         super().__init__()
@@ -95,6 +98,30 @@ class Holo_Processor(QObject):
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
         self._abort_requested = False   # 中途停止
+        self._preload_started = False
+        self._preload_done = False
+
+    @pyqtSlot()
+    def preload(self):
+        """Warm CUDA/models in this worker thread without blocking the GUI."""
+        if self._preload_started:
+            return
+        self._preload_started = True
+        _t0 = timer_start()
+        self.preload_message.emit("Startup preload: initializing CUDA, FFT and models ...")
+        try:
+            from utils.startup_preload import preload_runtime
+
+            preload_runtime(
+                self.config,
+                progress=lambda message: self.preload_message.emit(message),
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.preload_message.emit(f"Startup preload skipped: {exc}")
+        finally:
+            self._preload_done = True
+            timer_print("preload", "total", _t0)
 
     # 前置步骤：每个 action 依赖的已完成步骤（任一满足即可）与提示名称
     _PREREQ = {
@@ -102,7 +129,6 @@ class Holo_Processor(QObject):
         'spectrum':       ({'open_image', 'preprocessing'}, 'Open Image or PreProcessing'),
         'reconstruction': ({'spectrum'},               'Spectrum'),
         'focusing':       ({'reconstruction'},         'Reconstruction'),
-        'pchip':          ({'spectrum'},               'Spectrum'),
         'yolo_sort':      ({'spectrum'},               'Spectrum'),
         'polarization':   ({'focusing'},               'Focusing'),
         'segmentation':   ({'focusing'},               'Focusing'),
@@ -122,6 +148,37 @@ class Holo_Processor(QObject):
 
     @pyqtSlot(str)
     def run(self, action_key: str):
+        _t0 = timer_start()
+        try:
+            self._run_action(action_key)
+        except Exception as exc:
+            log_path = self._report_action_error(action_key, exc)
+            tab = 'Focusing' if action_key == 'pchip' else \
+                  'Track' if action_key == 'yolo_sort' else \
+                  action_key.capitalize().replace('_', ' ')
+            message = f"Error in [{action_key}]: {exc}"
+            if log_path:
+                message += f" (details: {log_path})"
+            self.image_ready.emit(tab, None, message)
+        finally:
+            timer_print("action", action_key, _t0)
+
+    def _report_action_error(self, action_key: str, exc: Exception) -> str:
+        traceback.print_exc()
+        log_dir = self.config.save_and_load.get('data_save_path') or os.getcwd()
+        log_path = os.path.join(log_dir, 'hololab_error.log')
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            with open(log_path, 'a', encoding='utf-8') as log_file:
+                log_file.write(
+                    f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] action={action_key}\n"
+                )
+                log_file.write(traceback.format_exc())
+            return log_path
+        except Exception:
+            return ''
+
+    def _run_action(self, action_key: str):
         # 前置步骤检查（open_image / refresh_image / save/load 无需检查）
         if action_key not in ('open_image', 'refresh_image',
                               'save_config', 'load_config', 'save_data', 'load_data',
@@ -292,8 +349,13 @@ class Holo_Processor(QObject):
             self._completed_steps.add('focusing')
 
         elif action_key == "pchip":
+            self.run("open_image")
+            self.run("spectrum")
             # PCHIP 快速自聚焦（独立于普通聚焦，不修改 focusing.method）
             _pchip_method = self.config.fast_focus.get('method', 'PCHIP_GPU')
+            if (self.config.fast_focus_multi.get('save_details', False)
+                    and _pchip_method in ('PCHIP', 'PCHIP_GPU')):
+                _pchip_method = 'Multi_PCHIP_GPU' if _pchip_method == 'PCHIP_GPU' else 'Multi_PCHIP'
             self.image_ready.emit("Focusing", {}, f"PCHIP Fast Focus: {_pchip_method}, On Going, Please wait ... ...")
             worker_focusing = Focusing(hologram=self.hologram, config=self.config, method=_pchip_method)
             worker_focusing.run()
@@ -382,8 +444,6 @@ class Holo_Processor(QObject):
                 self.run("reconstruction")
             if self.config.operation_options['run_focusing']:
                 self.run("focusing")
-            if self.config.operation_options['run_pchip']:
-                self.run("pchip")
             if self.config.operation_options['run_segmentation']:
                 self.run("segmentation")
             if self.config.operation_options['run_identification']:
@@ -506,6 +566,7 @@ class Holo_Processor(QObject):
 
             images_num     = len(images_urls)
             for i, image in enumerate(images_urls):
+                _t_image = timer_start()
 
                 self.config.file_info['image_path'] = os.path.dirname(image)
                 self.config.file_info['image_name'] = os.path.basename(image)
@@ -567,6 +628,7 @@ class Holo_Processor(QObject):
 
                 self.image_ready.emit("Multi Processing", [i + 1, images_num], 'Done.')   # 用list作为单幅图像处理完成的信号
                 np.array([i + 1, images_num])
+                timer_print("multi", f"image_{i + 1}_of_{images_num}", _t_image)
                 if self._check_abort():
                     self.image_ready.emit("Multi Processing", np.array([images_num]), f"Multi Processing Aborted.")
                     return
@@ -636,16 +698,12 @@ class Holo_Processor(QObject):
         self.images[img_key] = img_dict
         self.image_ready.emit(img_key, img_dict, self.hologram.status_msg)
     def _show_reconstruction(self):
-        '归一化'
+        # reconstruction 在 Reconstruction.modify_hologram_and_config 里已归一化为 uint8，
+        # 这里不再二次归一化（原地把 uint8 改成 float64 会浪费 ~1.5s + 4GB，并拖累下游 Focusing）。
+        # 显示归一化由 viewer.set_image 负责。
         reconstruction = self.hologram.reconstruction
-        for _key, _value in reconstruction.items():
-            abs_v = np.abs(_value.copy())
-            min_val = np.min(abs_v)
-            max_val = np.max(abs_v)
-            reconstruction[_key] = (abs_v - min_val) / (max_val - min_val)
-
         self.images["Reconstruction"] = reconstruction
-        self.image_ready.emit("Reconstruction", reconstruction, self.hologram.status_msg)  # 显示等待动画等
+        self.image_ready.emit("Reconstruction", reconstruction, self.hologram.status_msg)
     def _show_focusing(self):
         if self.hologram.focusing_each == {}:
             img_key = "Focusing"
@@ -719,6 +777,7 @@ class Holo_Processor(QObject):
 
 class Holo_Controller(QObject):
     run_signal = pyqtSignal(str)
+    preload_signal = pyqtSignal()
 
     def __init__(self, gui, processor: Holo_Processor):
         super().__init__()
@@ -727,10 +786,12 @@ class Holo_Controller(QObject):
 
         # connect signal to processor slot
         self.run_signal.connect(self.processor.run)
+        self.preload_signal.connect(self.processor.preload)
         self.connect_signals()
 
         self.processor.image_ready.connect(self.handle_image_ready)
         self.processor.save_load_operation.connect(self.handle_save_load_operation)
+        self.processor.preload_message.connect(self.handle_preload_message)
 
         self.gui.btn_multi_images_stop.clicked.connect(self.stop)
 
@@ -806,6 +867,12 @@ class Holo_Controller(QObject):
 
     def handle_save_load_operation(self, operation_name: str, message: str):
         self.gui.log_on_save_load(operation_name, message)
+
+    def handle_preload_message(self, message: str):
+        self.gui._update_image_log(message, color='#1565C0')
+
+    def start_preload(self):
+        self.preload_signal.emit()
 
     def stop(self):
         self.processor.stop()
@@ -1538,6 +1605,7 @@ class Data_Viewer(QWidget):
 class MainWindow(QMainWindow):
     param_changed = pyqtSignal(str, object)
     run_signal = pyqtSignal(str)
+    _SUPPORTED_IMAGE_EXTENSIONS = {'.bmp', '.jpg', '.jpeg', '.png', '.tif', '.tiff'}
 
     def __init__(self, config):
         super().__init__()
@@ -1548,6 +1616,9 @@ class MainWindow(QMainWindow):
         # self.load_config()
 
         self.init_ui()
+        self.setAcceptDrops(True)
+        for widget in self.findChildren(QWidget):
+            widget.setAcceptDrops(False)
 
         self.param_changed.connect(self.log_on_param_changed)
         self._operation_seconds = 0     # 用于计时器累加
@@ -1576,6 +1647,59 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(middle_panel, 5)
         main_layout.addWidget(right_panel, 1)
 
+    def _get_dropped_image_path(self, mime_data):
+        if not mime_data.hasUrls():
+            return None
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            file_path = os.path.normpath(url.toLocalFile())
+            if (os.path.isfile(file_path)
+                    and os.path.splitext(file_path)[1].lower() in self._SUPPORTED_IMAGE_EXTENSIONS):
+                return file_path
+        return None
+
+    def _can_open_image(self):
+        return not hasattr(self, 'btn_open_image') or self.btn_open_image.isEnabled()
+
+    def dragEnterEvent(self, event):
+        if self._can_open_image() and self._get_dropped_image_path(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._can_open_image() and self._get_dropped_image_path(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.statusBar().showMessage("HoloLab")
+        event.accept()
+
+    def dropEvent(self, event):
+        file_path = self._get_dropped_image_path(event.mimeData())
+        if file_path is None or not self._can_open_image():
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self._open_image_from_path(file_path)
+
+    def _open_image_from_path(self, file_path):
+        if not self._can_open_image():
+            self.statusBar().showMessage("Cannot open image while an operation is running")
+            return
+        file_path = os.path.normpath(file_path)
+        self.config.file_info['image_path'] = os.path.dirname(file_path)
+        self.config.file_info['image_name'] = os.path.basename(file_path)
+        if 'file_info.image_path' in self.input_fields:
+            self.input_fields['file_info.image_path'].setText(self.config.file_info['image_path'])
+        if 'file_info.image_name' in self.input_fields:
+            self.input_fields['file_info.image_name'].setText(self.config.file_info['image_name'])
+        self.statusBar().showMessage(f"Opening image: {file_path}")
+        self.run_signal.emit("open_image")
+
     def _menu_load_config(self):
         """File → Load Config: 弹出文件选择对话框"""
         file_path, _ = QFileDialog.getOpenFileName(
@@ -1596,15 +1720,7 @@ class MainWindow(QMainWindow):
             "Images (*.bmp *.jpg *.jpeg *.png *.tif *.tiff);;All Files (*)")
         if file_path:
             # 归一化路径分隔符（QFileDialog 可能返回混合 / 和 \\ 的路径）
-            file_path = os.path.normpath(file_path)
-            self.config.file_info['image_path'] = os.path.dirname(file_path)
-            self.config.file_info['image_name'] = os.path.basename(file_path)
-            # 更新 UI 上的路径显示
-            if 'file_info.image_path' in self.input_fields:
-                self.input_fields['file_info.image_path'].setText(self.config.file_info['image_path'])
-            if 'file_info.image_name' in self.input_fields:
-                self.input_fields['file_info.image_name'].setText(self.config.file_info['image_name'])
-            self.run_signal.emit("open_image")
+            self._open_image_from_path(file_path)
 
     def _init_menu_bar(self):
         menubar = self.menuBar()
@@ -2105,13 +2221,17 @@ class MainWindow(QMainWindow):
 
         '''分组_____________________________________'''
         operation_buttons = [self.btn_open_image, self.btn_preprocessing, self.btn_spectrum,
-                             self.btn_reconstruction, self.btn_focusing, self.btn_pchip,
+                             self.btn_reconstruction, self.btn_focusing,
                              self.btn_segmentation, self.btn_identification, self.btn_phase,
                              self.btn_polarization, self.btn_yolo_sort, self.btn_data_summary, self.btn_all_in_one]
         for btn in operation_buttons:
             btn.clicked.connect(lambda _, b=btn: self.log_on_button_clicked(b.text()))
             btn.setMinimumHeight(30)
             btn.setStyleSheet(self._style_button(btn.text()))
+        self.btn_pchip.clicked.connect(lambda _, b=self.btn_pchip: self.log_on_button_clicked(b.text()))
+        self.btn_pchip.setMinimumHeight(32)
+        self.btn_pchip.setStyleSheet(self._style_button("PCHIP Fast Focus"))
+        self.btn_pchip.setToolTip("Standalone pipeline: Open Image -> Spectrum -> PCHIP Fast Focus")
 
         '''布局_____________________________________'''
         '刷新图片'
@@ -2144,6 +2264,17 @@ class MainWindow(QMainWindow):
 
         'All in One 按钮的 操作选择'
         layout.addWidget(self.create_operation_options())
+
+        'PCHIP 独立流程'
+        pchip_separator = QFrame()
+        pchip_separator.setFrameShape(QFrame.Shape.HLine)
+        pchip_separator.setFrameShadow(QFrame.Shadow.Sunken)
+        layout.addWidget(pchip_separator)
+        pchip_label = QLabel("PCHIP Pipeline")
+        pchip_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        pchip_label.setStyleSheet("color: #00695C; font-weight: bold; font-size: 12px;")
+        layout.addWidget(pchip_label)
+        layout.addWidget(self.btn_pchip)
 
         layout.addStretch(3)
 
@@ -2264,6 +2395,29 @@ class MainWindow(QMainWindow):
                 }
                 QPushButton:pressed {
                     background-color: #A0A0A0;
+                }
+                QPushButton:disabled {
+                    background-color: #909090;
+                    color: #F0F0F0;
+                }
+            """
+
+        elif name == "PCHIP Fast Focus":
+            return """
+                QPushButton {
+                    background-color: #00897B;
+                    color: white;
+                    border: none;
+                    border-radius: 5px;
+                    padding: 6px 12px;
+                    font-weight: bold;
+                    font-size: 13px;
+                }
+                QPushButton:hover {
+                    background-color: #00796B;
+                }
+                QPushButton:pressed {
+                    background-color: #00695C;
                 }
                 QPushButton:disabled {
                     background-color: #909090;
@@ -2536,11 +2690,38 @@ class MainWindow(QMainWindow):
                 "options": non_pchip_methods,
                 "name": "Method"
             },
+            "focusing.score_method": {
+                "type": "combo",
+                "value": conf.get("score_method", "Edge"),
+                "options": conf.get("score_method_list", ["Edge", "Eigen", "GoG", "ToG"]),
+                "name": "Focus Score"
+            },
 
             "focusing.yolo_model_path": {
                 "type": "input",
                 "value": conf.get("yolo_model_path", ""),
                 "name": "Yolo Path"
+            },
+            "focusing.edge_model": {
+                "type": "combo",
+                "value": conf.get("edge_model", "DLEP"),
+                "options": conf.get("edge_model_list", ["DLEP", "RCF", "MicroEdgeSmall"]),
+                "name": "Edge Model"
+            },
+            "focusing.dlep_model_path": {
+                "type": "input",
+                "value": conf.get("dlep_model_path", ""),
+                "name": "DLEP Model Path"
+            },
+            "focusing.rcf_model_path": {
+                "type": "input",
+                "value": conf.get("rcf_model_path", ""),
+                "name": "RCF Model Path"
+            },
+            "focusing.microedge_model_path": {
+                "type": "input",
+                "value": conf.get("microedge_model_path", ""),
+                "name": "MicroEdge Model Path"
             },
             "focusing.min_particle_area": {
                 "type": "input",
@@ -2592,10 +2773,26 @@ class MainWindow(QMainWindow):
                 "name": "Method"
             },
 
+            "focusing.edge_model": {
+                "type": "combo",
+                "value": foc_conf.get("edge_model", "DLEP"),
+                "options": foc_conf.get("edge_model_list", ["DLEP", "RCF", "MicroEdgeSmall"]),
+                "name": "Edge Model"
+            },
+            "focusing.dlep_model_path": {
+                "type": "input",
+                "value": foc_conf.get("dlep_model_path", ""),
+                "name": "DLEP Model Path"
+            },
             "focusing.rcf_model_path": {
                 "type": "input",
                 "value": foc_conf.get("rcf_model_path", ""),
                 "name": "RCF Model Path"
+            },
+            "focusing.microedge_model_path": {
+                "type": "input",
+                "value": foc_conf.get("microedge_model_path", ""),
+                "name": "MicroEdge Model Path"
             },
             "focusing.rcf_scale": {
                 "type": "input",
@@ -2617,9 +2814,9 @@ class MainWindow(QMainWindow):
             },
             "fast_focus.metric": {
                 "type": "combo",
-                "value": ff_conf.get("metric", "variance"),
-                "options": ff_conf.get("metric_list", []),
-                "name": "Metric"
+                "value": ff_conf.get("metric", "Edge"),
+                "options": ff_conf.get("metric_list", ["Edge", "Eigen", "GoG", "ToG"]),
+                "name": "Focus Score"
             },
             "fast_focus.initial_points_factor": {
                 "type": "input",
@@ -2657,10 +2854,20 @@ class MainWindow(QMainWindow):
                 "value": str(ffm_conf.get("max_evals_per_particle", "50")),
                 "name": "Max Evals Per Particle"
             },
+            "fast_focus_multi.convergence_threshold": {
+                "type": "input",
+                "value": str(ffm_conf.get("convergence_threshold", "1e-6")),
+                "name": "Early Stop Threshold"
+            },
             "fast_focus_multi.crop_margin": {
                 "type": "input",
                 "value": str(ffm_conf.get("crop_margin", "20")),
                 "name": "Crop Margin (px)"
+            },
+            "fast_focus_multi.shape_bucketing": {
+                "type": "checkbox",
+                "value": ffm_conf.get("shape_bucketing", True),
+                "name": "Bucket & Prewarm Edge Shapes (CUDA)"
             },
             "fast_focus_multi.focus_field": {
                 "type": "combo",
@@ -2672,6 +2879,16 @@ class MainWindow(QMainWindow):
                 "type": "input",
                 "value": str(ffm_conf.get("gamma", "0.99")),
                 "name": "Gamma (Sobolev)"
+            },
+            "fast_focus_multi.save_details": {
+                "type": "checkbox",
+                "value": ffm_conf.get("save_details", False),
+                "name": "Save Per-Particle Z/Edge Details (Multi-PCHIP)"
+            },
+            "fast_focus_multi.save_details_path": {
+                "type": "input",
+                "value": ffm_conf.get("save_details_path", r"E:\Projects\HoloLabV1\results\PCHIP_Details"),
+                "name": "Details Save Path"
             },
 
             "line3": {"type": "line"},
@@ -3052,11 +3269,6 @@ class MainWindow(QMainWindow):
                 "type": "checkbox",
                 "value": conf.get("run_focusing", True),
                 "name": "Focusing"
-            },
-            "operation_options.run_pchip": {
-                "type": "checkbox",
-                "value": conf.get("run_pchip", False),
-                "name": "PCHIP Fast Focus"
             },
             "operation_options.run_segmentation": {
                 "type": "checkbox",
@@ -3816,6 +4028,11 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     config = HoloConfig()
+    # 启动时加载上次保存的 config（若存在），让 checkbox 等控件恢复上次状态（如 high_res）
+    _cfg_path = os.path.join(config.save_and_load.get('config_save_path', ''),
+                             config.save_and_load.get('config_save_name', 'config.json'))
+    if os.path.exists(_cfg_path):
+        config.load_config(_cfg_path)
 
     processor = Holo_Processor(config)
     processor_thread = QThread()
@@ -3827,6 +4044,7 @@ def main():
 
     window.resize(1525, 825)
     window.show()
+    QTimer.singleShot(0, controller.start_preload)
 
     app.aboutToQuit.connect(processor_thread.quit)
     app.aboutToQuit.connect(processor_thread.wait)

@@ -2,6 +2,7 @@ from module.hologram import Hologram
 from module.config import HoloConfig
 from utils.mock_data import MockData
 from common.constants import unit_cm, unit_mm, unit_um, unit_nm
+from common.timing import timer_start, timer_print
 
 import numpy as np
 import time
@@ -9,6 +10,13 @@ import cv2
 import os
 import pywt
 from scipy.ndimage import uniform_filter
+
+from utils.utils_for_focusing.rcf.models.model_loader import (
+    get_selected_focus_model,
+    load_selected_focus_model,
+    load_focus_model,
+    resolve_focus_model_path,
+)
 
 try:
     import torch
@@ -31,6 +39,11 @@ from utils.utils_for_focusing.rcf.data_loader import prepare_image_PIL, convert_
 
 from utils.fast_focus import FastFocusPCHIP, FastFocusPCHIP_GPU
 from utils.fast_focus_multi import MultiFocusPCHIP, MultiFocusPCHIP_GPU
+from utils.focus_score import (
+    ParticleFocusScorer,
+    normalize_score_method,
+    select_best_index,
+)
 
 
 class Focusing_LZM():
@@ -139,6 +152,7 @@ class Focusing:
     _model_loaded = False
     _yolo_model = None
     _rcf_model = None
+    _rcf_model_key = None
 
     def __init__(self, hologram, config, **kwargs):
 
@@ -148,6 +162,7 @@ class Focusing:
         self.focusing_z      = []   # 每个颗粒的聚焦深度位置
         self.focusing_xy     = []   # 每个颗粒的位置框坐标，嵌套列表[[x1,y1,x2,y2],
         self.focusing_each   = {}
+        self.details_save_path = None
 
         _t = time.time()
         _reconstruction      = hologram.reconstruction
@@ -156,6 +171,9 @@ class Focusing:
 
         # 提前读 method：stack_full（原分辨率）只给梯度/小波融合用，按需构建
         _method = kwargs.get('method', config.focusing['method'])
+        if (config.fast_focus_multi.get('save_details', False)
+                and _method in ('PCHIP', 'PCHIP_GPU')):
+            _method = 'Multi_PCHIP_GPU' if _method == 'PCHIP_GPU' else 'Multi_PCHIP'
         # high_res：勾选=原分辨率 stack_full（默认）；不勾=下采样融合(提速)，末尾放大回原图
         _high_res = config.reconstruction.get('high_res', True)
 
@@ -166,35 +184,40 @@ class Focusing:
             h_full, w_full = _reconstruction_list[0].shape[:2]
             self._full_h, self._full_w = h_full, w_full  # 记住原图尺寸（供融合末尾 resize）
 
-            # ★ 下采样 stack（AI/RCF 用，低分辨模式下也供 stack_full 复用）—— 先建
-            _t = time.time()
-            scale = config.focusing['rcf_scale']
-            h_small, w_small = h_full // scale, w_full // scale
-            _reconstruction_list_small = [
-                cv2.resize(img, (w_small, h_small), interpolation=cv2.INTER_LINEAR)
-                for img in _reconstruction_list
-            ]
-            self.stack = np.stack(_reconstruction_list_small, axis=2).astype(np.float32) * 255
-            print(f"[Focusing.init] 下采样 stack ({h_small}x{w_small}x{len(_reconstruction_list)}, rcf_scale={scale}): {time.time()-_t:.3f}s")
-
-            # ★ stack_full —— 仅融合方法构建；method=AI/PCHIP 等跳过
-            if _method in ('Gradient', 'Wavelet', 'AI_Gradient', 'AI_Wavelet'):
-                if _high_res:
-                    _t = time.time()
-                    # 先逐图连续 cast 成 float32（连续读写，cache 友好），再 stack + 原地 ×255。
-                    # 数值与 np.stack(...).astype(float32)*255 完全等价（先 cast 后 ×255）。
-                    num = len(_reconstruction_list)
-                    _layers = [np.ascontiguousarray(img, dtype=np.float32) for img in _reconstruction_list]
-                    self.stack_full = np.stack(_layers, axis=2)
-                    self.stack_full *= 255
-                    del _layers
-                    print(f"[Focusing.init] stack_full ({h_full}x{w_full}x{num}, src_dtype={_reconstruction_list[0].dtype}): {time.time()-_t:.3f}s")
-                else:
-                    # 低分辨：复用下采样 stack，不建原分辨率（省 ~6s），融合末尾放大回原图
-                    self.stack_full = self.stack
-                    print(f"[Focusing.init] stack_full 复用下采样 stack ({h_small}x{w_small}x{len(_reconstruction_list)}, high_res=False)")
-            else:
+            if _method in ('PCHIP', 'PCHIP_GPU', 'Multi_PCHIP', 'Multi_PCHIP_GPU'):
+                # PCHIP 直接使用频谱按需重建，不读取融合 stack
+                self.stack = None
                 self.stack_full = None
+                print("[Focusing.init] PCHIP 路径跳过 stack 构建")
+            else:
+                # ★ 下采样 stack（AI/RCF 用，低分辨模式下也供 stack_full 复用）—— 先建
+                _t = time.time()
+                scale = config.focusing['rcf_scale']
+                h_small, w_small = h_full // scale, w_full // scale
+                _reconstruction_list_small = [
+                    cv2.resize(img, (w_small, h_small), interpolation=cv2.INTER_LINEAR)
+                    for img in _reconstruction_list
+                ]
+                self.stack = np.stack(_reconstruction_list_small, axis=2).astype(np.float32)  # reconstruction 已 [0,255]，不再 ×255
+                print(f"[Focusing.init] 下采样 stack ({h_small}x{w_small}x{len(_reconstruction_list)}, rcf_scale={scale}): {time.time()-_t:.3f}s")
+
+                # ★ stack_full —— 仅融合方法构建；method=AI/PCHIP 等跳过
+                if _method in ('Gradient', 'Wavelet', 'AI_Gradient', 'AI_Wavelet'):
+                    if _high_res:
+                        _t = time.time()
+                        # reconstruction 已是 uint8 [0,255]（modify 阶段归一化），这里只 cast 成 float32
+                        # 连续读写，cache 友好。不再 ×255（否则 [0,65025]，clip 后全白）。
+                        num = len(_reconstruction_list)
+                        _layers = [np.ascontiguousarray(img, dtype=np.float32) for img in _reconstruction_list]
+                        self.stack_full = np.stack(_layers, axis=2)
+                        del _layers
+                        print(f"[Focusing.init] stack_full ({h_full}x{w_full}x{num}, src_dtype={_reconstruction_list[0].dtype}): {time.time()-_t:.3f}s")
+                    else:
+                        # 低分辨：复用下采样 stack，不建原分辨率（省 ~6s），融合末尾放大回原图
+                        self.stack_full = self.stack
+                        print(f"[Focusing.init] stack_full 复用下采样 stack ({h_small}x{w_small}x{len(_reconstruction_list)}, high_res=False)")
+                else:
+                    self.stack_full = None
         else:
             self._full_h, self._full_w = None, None
             self.stack_full = None
@@ -202,12 +225,32 @@ class Focusing:
 
         _t = time.time()
         self.method         = _method
+        if self.method in ('PCHIP', 'PCHIP_GPU'):
+            self.score_method = normalize_score_method(
+                config.fast_focus.get('metric', config.focusing.get('score_method', 'Edge'))
+            )
+            self.eigen_k_percent = float(config.fast_focus.get(
+                'eigen_k_percent', config.focusing.get('eigen_k_percent', 0.01)))
+            self.gaussian_sigma = float(config.fast_focus.get(
+                'gaussian_sigma', config.focusing.get('gaussian_sigma', 1.0)))
+        else:
+            self.score_method = normalize_score_method(
+                config.focusing.get('score_method', 'Edge')
+            )
+            self.eigen_k_percent = float(config.focusing.get('eigen_k_percent', 0.01))
+            self.gaussian_sigma = float(config.focusing.get('gaussian_sigma', 1.0))
         self.device         = torch.device(config.focusing['device'])
         self.gpu_id         = config.focusing['gpu_id']
         self.cpu_num        = config.focusing['cpu_num']        # cpu线程数
 
         self.yoloModel_path = config.focusing['yolo_model_path']
-        self.rcfModel_path  = config.focusing['rcf_model_path']
+        self.edge_model     = get_selected_focus_model(config)
+        self.rcfModel_path  = resolve_focus_model_path(config)
+        self._edge_model_key = (
+            self.edge_model,
+            os.path.abspath(self.rcfModel_path) if self.rcfModel_path else '',
+            str(self.device),
+        )
         self.rcf_scale      = config.focusing['rcf_scale']      # 用于rcf图像缩放
         # ★ 融合工作缩放，与 rcf_scale 解耦。默认 1 = 原分辨率；
         #   若内存/速度吃紧，可在 config.focusing 里加 'focus_scale': 2 或 3
@@ -228,28 +271,39 @@ class Focusing:
         if 'yoloModel' in kwargs:
             # 检查**kwargs中是否传入了yoloModel参数
             self.yoloModel  = kwargs['yoloModel']
-            self.rcfModel   = kwargs['rcfModel']
+            self.rcfModel   = kwargs.get('rcfModel')
 
         elif self.method in ['AI', 'AI_Wavelet', 'AI_Gradient']:
-            # AI 方法需要 YOLO + RCF 模型
-            if Focusing._yolo_model is None:
-                self.load_model()  # 同时加载 YOLO 和 RCF
+            # AI 方法需要 YOLO；Edge 评分还需要 RCF/DLEP 边缘模型
+            needs_edge_model = (self.score_method == 'Edge')
+            if (Focusing._yolo_model is None
+                    or (needs_edge_model and (
+                        Focusing._rcf_model is None
+                        or Focusing._rcf_model_key != self._edge_model_key))):
+                self.load_model()  # 按需加载 YOLO 与边缘模型
             else:
                 self.yoloModel = Focusing._yolo_model
                 self.yoloModel.net.to(self.device)
-                self.rcfModel = Focusing._rcf_model
-                if self.rcfModel is not None:
-                    self.rcfModel.to(self.device)
+                if needs_edge_model:
+                    self.rcfModel = Focusing._rcf_model
+                    if self.rcfModel is not None:
+                        self.rcfModel.to(self.device)
+                else:
+                    self.rcfModel = None
 
         elif self.method in ['PCHIP', 'PCHIP_GPU']:
             # PCHIP 方法只需要 RCF 模型，不需要 YOLO
             self.yoloModel = None
-            if Focusing._rcf_model is None:
-                self.load_rcf_model()
+            if self.score_method == 'Edge':
+                if (Focusing._rcf_model is None
+                        or Focusing._rcf_model_key != self._edge_model_key):
+                    self.load_rcf_model()
+                else:
+                    self.rcfModel = Focusing._rcf_model
+                    if self.rcfModel is not None:
+                        self.rcfModel.to(self.device)
             else:
-                self.rcfModel = Focusing._rcf_model
-                if self.rcfModel is not None:
-                    self.rcfModel.to(self.device)
+                self.rcfModel = None
 
         elif self.method in ['Multi_PCHIP', 'Multi_PCHIP_GPU']:
             # Multi_PCHIP 内部自行管理模型加载
@@ -271,6 +325,8 @@ class Focusing:
 
     # 执行函数，需要输入方法名称
     def run(self):
+        _t_total = timer_start()
+        _t = timer_start()
 
         if   self.method == 'Wavelet' and self.device.type == 'cpu':
             result = self.AutoFocusing_WaveLet_CPU()
@@ -309,8 +365,14 @@ class Focusing:
 
         else:
             print('No such choice!')
+        timer_print("focusing", "auto_focus", _t)
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("focusing", "update", _t)
+        _t = timer_start()
         self.save_to_file()
+        timer_print("focusing", "save", _t)
+        timer_print("focusing", "total", _t_total)
 
     def modify_hologram_and_config(self):
         self._hologram.focusing            = self.focusing
@@ -320,7 +382,10 @@ class Focusing:
         self._hologram.focusing_sobolev    = getattr(self, 'focusing_sobolev', None)
         self._hologram.focusing_rcf_edge   = getattr(self, 'focusing_rcf_edge', None)
         self._hologram.focusing_score_curve= getattr(self, 'focusing_score_curve', None)
-        self._hologram.status_msg          = f"Focusing Finished."
+        status_msg = "Focusing Finished."
+        if getattr(self, 'details_save_path', None):
+            status_msg += f" Details saved to: {self.details_save_path}"
+        self._hologram.status_msg          = status_msg
 
     def save_to_file(self):
 
@@ -333,34 +398,32 @@ class Focusing:
         if self.save_action:
             if not os.path.exists(save_path):
                 os.makedirs(save_path)
-            # print(f"Save Focusing to {save_path}")
-            '''总体'''
-            # focusing_norm = (self.focusing - np.min(self.focusing)) / (np.max(abs_v) - np.min(abs_v) + 1e-10)
-            save_name       = f"Focusing.png"
-            save_path_file  = os.path.join(save_path, save_name)
-            cv2.imwrite(save_path_file, self.focusing)
 
-            '''子图'''
+            '''子图归一化（CPU，快）'''
             focusing_each = self.focusing_each
             for _key, _value in focusing_each.items():
                 abs_v = np.abs(_value.copy())
                 normalized = (abs_v - np.min(abs_v)) / (np.max(abs_v) - np.min(abs_v) + 1e-10)
-                focusing_each[_key] = (normalized * 255).astype(np.uint8)  # 转为 [0, 255] 的 uint8
+                focusing_each[_key] = (normalized * 255).astype(np.uint8)
 
-            for _name, image in focusing_each.items():
-                save_name       = f"{_name}.png"
-                save_path_file  = os.path.join(save_path, save_name)
-                cv2.imwrite(save_path_file, image)
+            '''★ 异步写盘：总体 + 子图 PNG 用 daemon 线程后台写，不阻塞 focusing 步骤返回'''
+            total_img  = self.focusing.copy()  # 副本，避免与下游竞争
+            each_items = [(name, img) for name, img in focusing_each.items()]
+            def _write():
+                cv2.imwrite(os.path.join(save_path, "Focusing.png"), total_img)
+                for _name, image in each_items:
+                    cv2.imwrite(os.path.join(save_path, f"{_name}.png"), image)
+            import threading
+            threading.Thread(target=_write, daemon=True).start()
 
     # 只加载 RCF 模型（用于 PCHIP 方法），不加载 YOLO
     def load_rcf_model(self):
         """加载 RCF 边缘检测模型（用于 PCHIP 快速自聚焦的聚焦分数计算）"""
-        from utils.utils_for_focusing.rcf.models.RCF import RCF
-        self.rcfModel = RCF(self.device)
-        self.rcfModel.to(self.device)
-        checkpoint = torch.load(self.rcfModel_path, map_location=self.device)
-        self.rcfModel.load_state_dict(checkpoint['state_dict'])
+        self.rcfModel = load_focus_model(
+            self.rcfModel_path, self.device, expected_arch=self.edge_model
+        )
         Focusing._rcf_model = self.rcfModel
+        Focusing._rcf_model_key = self._edge_model_key
 
     # 在没有外部传入模型时，根据模型路径加载模型
     def load_model(self):
@@ -379,14 +442,16 @@ class Focusing:
                                   nms_iou=0.3,
                                   device=self.device)
 
-            # 边缘预测及图像拼接，13截面5颗粒的情况下耗时2s，暂时不做修改；get_data耗费时间和模型预测耗费时间各占一半
-            self.rcfModel = RCF(self.device)
-            self.rcfModel.to(self.device)
-            checkpoint = torch.load(self.rcfModel_path, map_location=self.device)
-            self.rcfModel.load_state_dict(checkpoint['state_dict'])
-
             Focusing._yolo_model = self.yoloModel
-            Focusing._rcf_model = self.rcfModel
+            if self.score_method == 'Edge':
+                # 边缘预测及图像拼接，13截面5颗粒的情况下耗时2s，暂时不做修改；get_data耗费时间和模型预测耗费时间各占一半
+                self.rcfModel = load_focus_model(
+                    self.rcfModel_path, self.device, expected_arch=self.edge_model
+                )
+                Focusing._rcf_model = self.rcfModel
+                Focusing._rcf_model_key = self._edge_model_key
+            else:
+                self.rcfModel = None
 
     # ========================================================================
     # 小波法：在 focus_scale 分辨率融合一次，最后只放大回原图一次
@@ -643,56 +708,45 @@ class Focusing:
         return self.focusing
 
     def AutoFocusing_Gradient_Variance_GPU(self):
-        # ★ 用原分辨率 stack，按 focus_scale 只缩放一次
+        # ★ 单次上传 stack_full -> (1,N,H,W)，全程 GPU：avg_pool2d 算方差、gather 融合，一次 D2H
+        #   原实现：逐层 astype 拷贝 + 30 次 H2D + 60 次 conv2d + 二次 H2D(stack_t)，约 0.8-1.0s
         h_full, w_full, num_images = self.stack_full.shape
         fs = max(1, int(self.focus_scale))
         h_small, w_small = h_full // fs, w_full // fs
 
-        if (h_small, w_small) == (h_full, w_full):
-            images_np = [self.stack_full[:, :, i].astype(np.float32) for i in range(num_images)]
-        else:
-            images_np = [
-                cv2.resize(self.stack_full[:, :, i], (w_small, h_small),
-                           interpolation=cv2.INTER_AREA).astype(np.float32)
-                for i in range(num_images)
-            ]
-
-        window_size = 5
         device = torch.device('cuda')
-        images_gpu = [torch.from_numpy(img).unsqueeze(0).unsqueeze(0).to(device) for img in images_np]
+        window_size = 5
+        pad = window_size // 2
 
-        kernel = torch.ones((1, 1, window_size, window_size), dtype=torch.float32).to(device) / (window_size ** 2)
-        var_maps = []
-
-        for img in images_gpu:
-            mean = F.conv2d(img, kernel, padding=window_size // 2)
-            sq_mean = F.conv2d(img ** 2, kernel, padding=window_size // 2)
-            variance = sq_mean - mean ** 2
-            var_maps.append(variance.squeeze(1))
-
-        var_stack = torch.stack(var_maps, dim=-1)
-        max_indices = torch.argmax(var_stack, dim=-1).squeeze(0)  # (H_s, W_s)
-
-        # ★ 融合搬上 GPU：stack_full -> (1,N,H,W)，按 max_indices 用 gather 一次取像素
+        # 一次上传（H2D 2.2GB，仅此一次）
         stack_t = torch.from_numpy(np.ascontiguousarray(self.stack_full)).to(device).permute(2, 0, 1).unsqueeze(0)  # (1,N,H,W)
 
-        if (h_small, w_small) == (h_full, w_full):
-            idx_full = max_indices  # (H,W) long, on GPU
+        # focus_scale 下采样到工作分辨率（mode='area' 等价 INTER_AREA）
+        if (h_small, w_small) != (h_full, w_full):
+            stack_s = F.interpolate(stack_t, size=(h_small, w_small), mode='area')
         else:
-            # mask 最近邻放大到原分辨率（等价 INTER_NEAREST）
-            idx_full = F.interpolate(
-                max_indices.unsqueeze(0).unsqueeze(0).float(),
-                size=(h_full, w_full), mode='nearest'
-            ).long().squeeze(0).squeeze(0)  # (H_full, W_full)
+            stack_s = stack_t
 
-        idx = idx_full.reshape(1, 1, h_full, w_full)                   # (1,1,H,W)
-        fused = torch.gather(stack_t, 1, idx).squeeze(0).squeeze(0)    # (H,W)
+        # 方差图：reflect pad + avg_pool2d（等价 5×5 均值），一次处理所有层
+        padded = F.pad(stack_s, (pad,) * 4, mode='reflect')
+        mean = F.avg_pool2d(padded, window_size, stride=1)
+        sq_mean = F.avg_pool2d(padded ** 2, window_size, stride=1)
+        var = sq_mean - mean ** 2                       # (1,N,Hs,Ws)
 
-        # ★ 放大回原分辨率（high_res=False 时 stack_full 是下采样，融合输出需放大）
+        max_indices = torch.argmax(var, dim=1, keepdim=True)  # (1,1,Hs,Ws)
+
+        # mask 放大到原分辨率（如 focus_scale>1）并从原分辨率 stack 取像素
+        if (h_small, w_small) == (h_full, w_full):
+            idx_full = max_indices
+        else:
+            idx_full = F.interpolate(max_indices.float(), size=(h_full, w_full), mode='nearest').long()
+
+        fused = torch.gather(stack_t, 1, idx_full).squeeze(0).squeeze(0)  # (H,W)
+
+        # 放大回原分辨率（high_res=False 时 stack_full 是下采样）
         _out = fused.cpu().numpy()
         if _out.shape[:2] != (self._full_h, self._full_w):
-            _out = cv2.resize(_out, (self._full_w, self._full_h),
-                              interpolation=cv2.INTER_LINEAR)
+            _out = cv2.resize(_out, (self._full_w, self._full_h), interpolation=cv2.INTER_LINEAR)
         self.focusing = np.clip(_out, 0, 255).astype(np.uint8)
         return self.focusing
 
@@ -703,19 +757,25 @@ class Focusing:
         self.focusing = wavelet_processed
 
     def AutoFocusing_Gradient_Variance_AI_GPU(self):
+        _t0 = time.time()
         wavelet_processed = self.AutoFocusing_Gradient_Variance_GPU()
+        _t1 = time.time()
         particles, positions = self.AutoFocusing_AI_GPU(get_position=True)
+        _t2 = time.time()
         self._paste_particles_fullres(wavelet_processed, particles, positions)
+        _t3 = time.time()
         self.focusing = wavelet_processed
+        print(f'[AI_Gradient] 融合 {_t1-_t0:.3f}s | AI(追踪+预测) {_t2-_t1:.3f}s | paste {_t3-_t2:.3f}s')
 
     def AutoFocusing_AI_CPU(self, get_position=False):
         # 强制使用 CPU 设备
         device = torch.device('cpu')
-        self.rcfModel.to(device)
-        self.rcfModel.eval()
+        if self.score_method == 'Edge':
+            self.rcfModel.to(device)
+            self.rcfModel.eval()
 
         # 设置 CPU 推理线程数
-        if hasattr(self, 'cpu_num') and self.cpu_num:
+        if self.score_method == 'Edge' and hasattr(self, 'cpu_num') and self.cpu_num:
             torch.set_num_threads(self.cpu_num)
 
         def create_square_mosaic(images, fill_value=128):
@@ -755,19 +815,36 @@ class Focusing:
         else:
             stacks, stacks_ori, names = tracker.get_stacks()
 
-        processor = RCFProcessor(self.rcfModel, device, stacks, stacks_ori, rcf_scale=1,
-                                 z_list=self._hologram.reconstruction_z)
-
-        # ★ 使用线程池代替进程池，避免 GPU/CPU 跨设备错误
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=self.cpu_num if self.cpu_num else 4) as executor:
-            results = list(executor.map(processor.process_stack, range(len(stacks))))
-
         focused_particles = []
         focusing_zs = []
-        for focused_img, focusing_z in results:
-            focused_particles.append(focused_img)
-            focusing_zs.append(focusing_z)
+        if self.score_method == 'Edge':
+            processor = RCFProcessor(self.rcfModel, device, stacks, stacks_ori, rcf_scale=1,
+                                     z_list=self._hologram.reconstruction_z)
+
+            # ★ 使用线程池代替进程池，避免 GPU/CPU 跨设备错误
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=self.cpu_num if self.cpu_num else 4) as executor:
+                results = list(executor.map(processor.process_stack, range(len(stacks))))
+
+            for focused_img, focusing_z in results:
+                focused_particles.append(focused_img)
+                focusing_zs.append(focusing_z)
+        else:
+            scorer = ParticleFocusScorer(
+                method=self.score_method,
+                device=device,
+                eigen_k_percent=self.eigen_k_percent,
+                gaussian_sigma=self.gaussian_sigma,
+            )
+            z_list = self._hologram.reconstruction_z
+            for stack, stack_ori in zip(stacks, stacks_ori):
+                scores = [scorer.score(img) for img in stack]
+                best_idx = select_best_index(scores)
+                focused_img = stack_ori[best_idx]
+                if isinstance(focused_img, torch.Tensor):
+                    focused_img = focused_img.detach().cpu().numpy()
+                focused_particles.append(np.squeeze(np.asarray(focused_img)))
+                focusing_zs.append(z_list[best_idx])
 
         self.focusing_z = focusing_zs
 
@@ -843,26 +920,54 @@ class Focusing:
         d = time.time()
 
         e = time.time()
+        t_loader = 0.0; t_rcf = 0.0; t_sq = 0.0
+        direct_scorer = None
+        if self.score_method != 'Edge':
+            direct_scorer = ParticleFocusScorer(
+                method=self.score_method,
+                device=self.device,
+                eigen_k_percent=self.eigen_k_percent,
+                gaussian_sigma=self.gaussian_sigma,
+            )
         for i, stack in enumerate(stacks):
             stack_ori = stacks_ori[i]
-            # V0
-            # img_tmp, name_tmp = rcf_predict(self.rcfModel, get_dataset(stack, stack_ori, k_size=self.rcf_scale), device=self.device)
+            if self.score_method == 'Edge':
+                # V1
+                _t = time.time()
+                dataset = RCFLoader(stack, stack_ori, k_size=1)
+                loader = DataLoader(dataset, batch_size=64, num_workers=0, pin_memory=True)
+                t_loader += time.time() - _t
 
-            # V1
-            dataset = RCFLoader(stack, stack_ori, k_size=1)
-            loader = DataLoader(dataset, batch_size=64, num_workers=0, pin_memory=True)
+                _t = time.time()
+                img_tmp, index_tmp = rcf_predict_V1(self.rcfModel, loader, device=self.device)
+                t_rcf += time.time() - _t
 
-            img_tmp, index_tmp = rcf_predict_V1(self.rcfModel, loader, device=self.device)
-            img_tmp = torch.squeeze(img_tmp.squeeze()).cpu().numpy()
-            focused_particles.append(img_tmp)  # 聚焦颗粒图像列表, note
+                _t = time.time()
+                img_tmp = torch.squeeze(img_tmp.squeeze()).cpu().numpy()
+                focused_particles.append(img_tmp)  # 聚焦颗粒图像列表, note
+                self.focusing_z.append(self._hologram.reconstruction_z[index_tmp])      # 各个颗粒的聚焦z
+                t_sq += time.time() - _t
+            else:
+                _t = time.time()
+                scores = [direct_scorer.score(img) for img in stack]
+                index_tmp = select_best_index(scores)
+                t_rcf += time.time() - _t
 
-            self.focusing_z.append(self._hologram.reconstruction_z[index_tmp])      # 各个颗粒的聚焦z
-
-            # 保存显示
-            # cv2.imwrite(os.path.join(r'F:\dongjiayao\Data\HoloLab_testData\autofocus\ai_output', "{}.jpg".format(i)), img_tmp)
+                _t = time.time()
+                img_tmp = stack_ori[index_tmp]
+                if isinstance(img_tmp, torch.Tensor):
+                    img_tmp = img_tmp.detach().cpu().numpy()
+                img_tmp = np.squeeze(np.asarray(img_tmp))
+                focused_particles.append(img_tmp)
+                self.focusing_z.append(self._hologram.reconstruction_z[index_tmp])
+                t_sq += time.time() - _t
         f = time.time()
-        print('追踪', d - c,
-              '预测', f - e)
+        print('追踪', f'{d - c:.3f}s',
+              '预测', f'{f - e:.3f}s', f'(颗粒数 {len(stacks)})')
+        if self.score_method == 'Edge':
+            print(f'  预测细分: RCFLoader+DataLoader {t_loader:.3f}s | rcf_predict_V1 {t_rcf:.3f}s | squeeze+cpu {t_sq:.3f}s')
+        else:
+            print(f'  评分细分: {self.score_method} score {t_rcf:.3f}s')
         if get_position:
             return focused_particles, positions
         else:
@@ -1015,6 +1120,7 @@ class Focusing:
     # PCHIP 快速自聚焦方法
     # ========================================================================
     def AutoFocusing_PCHIP(self):
+        _t0 = time.time()
         fast_focus = FastFocusPCHIP(
             hologram=self._hologram, config=self._config,
             rcf_model=(self.rcfModel if hasattr(self, 'rcfModel') else None),
@@ -1027,10 +1133,12 @@ class Focusing:
         self.focusing_sobolev = getattr(fast_focus, '_sobolev_image_full', None)
         self.focusing_rcf_edge = getattr(fast_focus, '_rcf_edge_map_full', None)
         self.focusing_score_curve = getattr(fast_focus, '_score_curve_image', None)
+        print(f"[PCHIP-Time] AutoFocusing_PCHIP total: {time.time() - _t0:.3f}s")
         return image
 
     def AutoFocusing_PCHIP_GPU(self):
         try:
+            _t0 = time.time()
             fast_focus = FastFocusPCHIP_GPU(
                 hologram=self._hologram, config=self._config,
                 rcf_model=(self.rcfModel if hasattr(self, 'rcfModel') else None),
@@ -1043,6 +1151,7 @@ class Focusing:
             self.focusing_sobolev = getattr(fast_focus, '_sobolev_image_full', None)
             self.focusing_rcf_edge = getattr(fast_focus, '_rcf_edge_map_full', None)
             self.focusing_score_curve = getattr(fast_focus, '_score_curve_image', None)
+            print(f"[PCHIP-Time] AutoFocusing_PCHIP_GPU total: {time.time() - _t0:.3f}s")
             return image
         except ImportError:
             return self.AutoFocusing_PCHIP()
@@ -1051,6 +1160,7 @@ class Focusing:
     # Multi_PCHIP 多颗粒 PCHIP 自聚焦
     # ========================================================================
     def AutoFocusing_Multi_PCHIP(self):
+        _t0 = time.time()
         focuser = MultiFocusPCHIP(self._hologram, self._config)
         focuser.run()
         self.focusing = focuser.focusing
@@ -1059,10 +1169,14 @@ class Focusing:
         self.focusing_each = focuser.focusing_each
         self.focusing_sobolev = getattr(focuser, 'focusing_sobolev', None)
         self.focusing_each_sobolev = getattr(focuser, 'focusing_each_sobolev', {})
+        if focuser.save_details and focuser._detail_counts:
+            self.details_save_path = focuser.save_details_root
+        print(f"[PCHIP-Time] AutoFocusing_Multi_PCHIP total: {time.time() - _t0:.3f}s")
         return self.focusing
 
     def AutoFocusing_Multi_PCHIP_GPU(self):
         try:
+            _t0 = time.time()
             focuser = MultiFocusPCHIP_GPU(self._hologram, self._config)
             focuser.run()
             self.focusing = focuser.focusing
@@ -1071,6 +1185,9 @@ class Focusing:
             self.focusing_each = focuser.focusing_each
             self.focusing_sobolev = getattr(focuser, 'focusing_sobolev', None)
             self.focusing_each_sobolev = getattr(focuser, 'focusing_each_sobolev', {})
+            if focuser.save_details and focuser._detail_counts:
+                self.details_save_path = focuser.save_details_root
+            print(f"[PCHIP-Time] AutoFocusing_Multi_PCHIP_GPU total: {time.time() - _t0:.3f}s")
             return self.focusing
         except ImportError:
             return self.AutoFocusing_Multi_PCHIP()
@@ -1160,10 +1277,7 @@ def batch_Focusing_with_bar(config):
                       confidence=0.5,
                       nms_iou=0.3,
                       device=device)
-    rcf_model = RCF(device)
-    rcf_model.to(device)
-    checkpoint = torch.load(config.focusing['rcf_model_path'])
-    rcf_model.load_state_dict(checkpoint['state_dict'])
+    rcf_model = load_selected_focus_model(config, device)
 
     sub_roots = [
         d for d in os.listdir(root)

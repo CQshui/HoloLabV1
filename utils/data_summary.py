@@ -44,6 +44,7 @@ import pandas as pd
 import seaborn as sns
 from typing import Optional, Callable, List, Dict, Any, Tuple
 from PIL import Image
+from common.timing import timer_start, timer_print
 
 class DataSummary_LZM:
     def __init__(self, hologram=None, config=None):
@@ -122,21 +123,35 @@ class DataSummary:
             self.image_name     = os.path.splitext(config.file_info['image_name'])[0]
 
     def run(self):
+        _t_total = timer_start()
         # 首先分析每张图像，获取颗粒基本信息
+        _t = timer_start()
         self.Particle_Size_Information()
+        timer_print("data_summary", "particle_info", _t)
 
         # 根据标志位执行不同的分析
         if self.ssc == True:
+            _t = timer_start()
             self.analyze_concentration_info()
+            timer_print("data_summary", "concentration", _t)
 
         if self.size == True:
+            _t = timer_start()
             self.analyze_particle_statistics()
+            timer_print("data_summary", "statistics", _t)
 
         if self.category == True:
+            _t = timer_start()
             self.analyze_classification_info()
+            timer_print("data_summary", "classification", _t)
 
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("data_summary", "update", _t)
+        _t = timer_start()
         self.save_to_file()
+        timer_print("data_summary", "save", _t)
+        timer_print("data_summary", "total", _t_total)
     def modify_hologram_and_config(self):
         if self.data_summary_judge:
             self._hologram.particle_information     = self.particle_information

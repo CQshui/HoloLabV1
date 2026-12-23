@@ -6,6 +6,7 @@ from common.constants import unit_cm, unit_mm, unit_um, unit_nm
 import os
 import cv2
 import numpy as np
+from common.timing import timer_start, timer_print
 
 try:
     # import cupy as cp
@@ -298,8 +299,10 @@ class Polarization():
             self.image_name     = os.path.splitext(config.file_info['image_name'])[0]
 
     def run(self):
+        _t_total = timer_start()
         # 分割图像
         if self.split_image:
+            _t = timer_start()
             if   self.split_mode == 'quadrant':
                 self._split_quadrant()
             elif self.split_mode == 'super_pixel':
@@ -308,16 +311,24 @@ class Polarization():
                 raise ValueError(f"Unknown: {self.split_mode}. Using 'quadrant' or 'super_pixel'。")
 
             self._refresh_hologram()
+            timer_print("polarization", "split", _t)
 
         # 计算参数
         if self.polar_coeff:
+            _t = timer_start()
             if self.device == 'gpu':
                 self._calculate_polarization_gpu()
             else:
                 self._calculate_polarization_cpu()
+            timer_print("polarization", "calculate", _t)
 
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("polarization", "update", _t)
+        _t = timer_start()
         self.save_to_file()
+        timer_print("polarization", "save", _t)
+        timer_print("polarization", "total", _t_total)
 
     def modify_hologram_and_config(self):
         if self.hologram_instance is not None:

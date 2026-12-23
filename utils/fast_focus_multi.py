@@ -13,6 +13,9 @@ import cv2
 import time
 import numpy as np
 import torch
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 from PIL import Image
 from typing import List, Tuple, Optional, Dict, Set
 from scipy.interpolate import PchipInterpolator
@@ -26,7 +29,16 @@ from common.constants import unit_cm, unit_mm, unit_um, unit_nm
 
 from utils.utils_for_focusing.sort.kalman_trace_iou_center import Kalman_tracker, Sort
 from utils.utils_for_focusing.yoloV8.yolo import YOLO
-from utils.utils_for_focusing.rcf.models.RCF import RCF
+from utils.utils_for_focusing.rcf.models.model_loader import (
+    get_selected_focus_model,
+    load_selected_focus_model,
+    resolve_focus_model_path,
+)
+from utils.focus_score import (
+    EDGE_SHAPE_BUCKETS,
+    ParticleFocusScorer,
+    normalize_score_method,
+)
 from utils.utils_for_focusing.rcf.data_loader import prepare_image_PIL, convert_to_rgb
 from utils.utils_for_focusing.rcf.rcf_predict import calculate_brightness_concentration
 from utils.utils_for_focusing.final import RCFLoader, rcf_predict_V1
@@ -141,6 +153,11 @@ class MultiFocusPCHIP:
     5. 重复直到所有颗粒收敛或达到最大轮次
     """
 
+    _yolo_model = None
+    _yolo_model_key = None
+    _edge_model_cache = None
+    _edge_model_cache_key = None
+
     def __init__(self, hologram, config):
         self._hologram = hologram
         self._config = config
@@ -166,55 +183,193 @@ class MultiFocusPCHIP:
         self.cpu_num = config.focusing.get('cpu_num', 1)
         self.rcf_scale = config.focusing.get('rcf_scale', 8)
 
-        # YOLO + RCF 模型
-        self.yoloModel = None
-        self.rcfModel = None
-        self._load_models()
-
         # 结果
         self.focusing = None            # 全尺寸聚焦图像
         self.focusing_z = []            # 每个颗粒的聚焦 z
         self.focusing_xy = []           # 每个颗粒的 (x1, y1, x2, y2)
         self.focusing_each = {}         # 每个颗粒的聚焦子图
+        self._amplitude_cache: Dict[float, np.ndarray] = {}
+        self._amplitude_cache_hits = 0
+        self._amplitude_cache_misses = 0
 
         # 多颗粒 PCHIP 配置
         self.initial_global_planes = config.fast_focus_multi.get('initial_global_planes', 5)
         self.max_pchip_rounds = config.fast_focus_multi.get('max_pchip_rounds', 50)
         self.max_evals_per_particle = config.fast_focus_multi.get('max_evals_per_particle', 12)
         self.crop_margin = config.fast_focus_multi.get('crop_margin', 20)  # 局部裁剪边距
+        self.convergence_threshold = float(
+            config.fast_focus_multi.get('convergence_threshold', 1e-6))
 
         # 重建场送入 RCF 的形式：'amplitude'(振幅|O|) 或 'sobolev_h1'(复振幅梯度)
         # sobolev_h1: √((1-γ)|O|² + γ|∇O|²)，|∇O|²=(∇A)²+(A∇φ)² 融合振幅与相位梯度。
         self.focus_field = config.fast_focus_multi.get('focus_field', 'amplitude')
         self.gamma = config.fast_focus_multi.get('gamma', 0.99)
+        self.score_method = normalize_score_method(
+            config.fast_focus.get('metric', config.focusing.get('score_method', 'Edge'))
+        )
+        self.eigen_k_percent = float(config.fast_focus.get(
+            'eigen_k_percent', config.focusing.get('eigen_k_percent', 0.01)))
+        self.gaussian_sigma = float(config.fast_focus.get(
+            'gaussian_sigma', config.focusing.get('gaussian_sigma', 1.0)))
+
+        # 逐颗粒保存各 z 的振幅图、RCF 边缘图和分数曲线
+        self.save_details = bool(config.fast_focus_multi.get('save_details', False))
+        self.save_details_root = None
+        self._detail_counts: Dict[str, int] = {}
+        # 固定尺寸桶 + 启动预热，避免每张新图/每颗粒新 crop 尺寸触发
+        # 一次性的 cuDNN 形状初始化与 CUDA Graph 捕获开销。
+        self.shape_bucketing = bool(
+            config.fast_focus_multi.get('shape_bucketing', True)
+        ) and self.device.type == 'cuda'
+        self.edge_bucket_shapes = None
+        if self.save_details:
+            save_and_load = getattr(config, 'save_and_load', {}) or {}
+            file_info = getattr(config, 'file_info', {}) or {}
+            default_path = os.path.join(save_and_load.get('data_save_path', ''), 'PCHIP_Details')
+            base_path = str(config.fast_focus_multi.get('save_details_path', '') or default_path).strip()
+            image_name = file_info.get('image_name', '') or ''
+            image_stem = os.path.splitext(os.path.basename(image_name))[0] or 'image'
+            self.save_details_root = os.path.abspath(os.path.join(os.path.expanduser(base_path), image_stem))
+
+        # YOLO + 按需加载边缘模型
+        self.yoloModel = None
+        self.rcfModel = None
+        self.scorer = None
+        self.edge_scorer = None
+        _t0 = time.time()
+        self._load_models()
+        print(f"[PCHIP-Time] multi: model loading total: {time.time() - _t0:.3f}s")
 
     def _load_models(self):
-        """加载 YOLO 和 RCF 模型"""
+        """加载 YOLO；Edge 评分或保存边缘图时加载边缘模型。"""
         # YOLO
+        _t0 = time.time()
         yolo_path = self._config.focusing.get('yolo_model_path', '')
         CUDA_Available = (self.device.type == 'cuda')
 
         if os.path.exists(yolo_path):
-            self.yoloModel = YOLO(input_shape=[640, 640], phi='s',
-                                  model_path=yolo_path,
-                                  cuda=CUDA_Available,
-                                  letterbox_image=True,
-                                  confidence=0.5,
-                                  nms_iou=0.3,
-                                  device=self.device
-                                  )
-            # self.yoloModel.load_weights(yolo_path)
-            # self.yoloModel.to(self.device)
+            stat = os.stat(yolo_path)
+            yolo_key = (
+                os.path.abspath(yolo_path),
+                str(self.device),
+                CUDA_Available,
+                stat.st_mtime_ns,
+                stat.st_size,
+            )
+            if (MultiFocusPCHIP._yolo_model is not None
+                    and MultiFocusPCHIP._yolo_model_key == yolo_key):
+                self.yoloModel = MultiFocusPCHIP._yolo_model
+            else:
+                self.yoloModel = YOLO(input_shape=[640, 640], phi='s',
+                                      model_path=yolo_path,
+                                      cuda=CUDA_Available,
+                                      letterbox_image=True,
+                                      confidence=0.5,
+                                      nms_iou=0.3,
+                                      device=self.device
+                                      )
+                MultiFocusPCHIP._yolo_model = self.yoloModel
+                MultiFocusPCHIP._yolo_model_key = yolo_key
+        print(f"[PCHIP-Time] multi: YOLO load: {time.time() - _t0:.3f}s")
 
-        # RCF
-        from utils.utils_for_focusing.rcf.models.RCF import RCF
-        rcf_path = self._config.focusing.get('rcf_model_path', '')
-        if os.path.exists(rcf_path):
-            self.rcfModel = RCF(self.device)
-            checkpoint = torch.load(rcf_path, map_location=self.device)
-            self.rcfModel.load_state_dict(checkpoint['state_dict'])
-            self.rcfModel.to(self.device)
-            self.rcfModel.eval()
+        # 边缘模型（按 Edge Model 配置选择 DLEP 或 RCF）
+        _t0 = time.time()
+        self.edge_model = get_selected_focus_model(self._config)
+        self.rcf_model_path = resolve_focus_model_path(self._config)
+        rcf_path = self.rcf_model_path
+        need_edge_visual = self.save_details and self.score_method != 'Edge'
+        need_edge_model = (self.score_method == 'Edge') or need_edge_visual
+        if need_edge_model and os.path.exists(rcf_path):
+            stat = os.stat(rcf_path)
+            edge_key = (
+                self.edge_model,
+                os.path.abspath(rcf_path),
+                str(self.device),
+                stat.st_mtime_ns,
+                stat.st_size,
+            )
+            if (MultiFocusPCHIP._edge_model_cache is not None
+                    and MultiFocusPCHIP._edge_model_cache_key == edge_key):
+                self.rcfModel = MultiFocusPCHIP._edge_model_cache
+                self.rcfModel.to(self.device).eval()
+            else:
+                self.rcfModel = load_selected_focus_model(self._config, self.device)
+                MultiFocusPCHIP._edge_model_cache = self.rcfModel
+                MultiFocusPCHIP._edge_model_cache_key = edge_key
+        if self.shape_bucketing and need_edge_model:
+            if (self.rcfModel is not None
+                    and getattr(self.rcfModel, 'CUDA_GRAPH_SAFE', False)):
+                self.edge_bucket_shapes = EDGE_SHAPE_BUCKETS
+            else:
+                print(
+                    f"[PCHIP-Time] multi: shape bucketing skipped "
+                    f"(edge model={self.edge_model} does not use CUDA Graph)"
+                )
+        print(f"[PCHIP-Time] multi: edge model load: {time.time() - _t0:.3f}s")
+
+        self.scorer = ParticleFocusScorer(
+            method=self.score_method,
+            device=self.device,
+            edge_model=self.rcfModel if self.score_method == 'Edge' else None,
+            eigen_k_percent=self.eigen_k_percent,
+            gaussian_sigma=self.gaussian_sigma,
+            bucket_shapes=self.edge_bucket_shapes,
+        )
+        self.scorer.timing = True
+        if need_edge_visual and self.rcfModel is not None:
+            self.edge_scorer = ParticleFocusScorer(
+                method='Edge',
+                device=self.device,
+                edge_model=self.rcfModel,
+                bucket_shapes=self.edge_bucket_shapes,
+            )
+            self.edge_scorer.timing = True
+
+        if self.device.type == 'cuda' and self.edge_bucket_shapes:
+            _t_prewarm = time.time()
+            bucket_count = len(self.edge_bucket_shapes)
+            warmed = 0
+            if self.scorer.uses_edge_model:
+                warmed += self.scorer.prewarm_edge_shapes(batch_sizes=(1,))
+            if self.edge_scorer is not None:
+                warmed += self.edge_scorer.prewarm_edge_shapes(batch_sizes=(1,))
+            active_edge_scorer = (
+                self.scorer if self.scorer.uses_edge_model else self.edge_scorer
+            )
+            ready_shapes = (
+                active_edge_scorer.get_ready_bucket_shapes()
+                if active_edge_scorer is not None
+                else self.edge_bucket_shapes
+            )
+            if getattr(self.rcfModel, 'CUDA_GRAPH_SAFE', False):
+                if not ready_shapes:
+                    print(
+                        "[PCHIP-Time] multi: no CUDA Graph bucket is ready; "
+                        "disabling shape bucketing for this run"
+                    )
+                    self.scorer.bucket_shapes = ()
+                    if self.edge_scorer is not None:
+                        self.edge_scorer.bucket_shapes = ()
+                    self.edge_bucket_shapes = None
+                elif len(ready_shapes) < len(self.edge_bucket_shapes):
+                    missing = [
+                        size for size in self.edge_bucket_shapes
+                        if size not in ready_shapes
+                    ]
+                    print(
+                        f"[PCHIP-Time] multi: CUDA Graph unavailable for "
+                        f"buckets {missing}; using ready buckets {list(ready_shapes)}"
+                    )
+                    for scorer in (self.scorer, self.edge_scorer):
+                        if scorer is not None:
+                            scorer.bucket_shapes = ready_shapes
+                    self.edge_bucket_shapes = ready_shapes
+            print(
+                f"[PCHIP-Time] multi: prewarm edge shapes "
+                f"(model={self.edge_model}, "
+                f"{bucket_count} buckets, new={warmed}): "
+                f"{time.time() - _t_prewarm:.3f}s"
+            )
 
     def _reconstruct_complex_batch(self, z_values: List[float]) -> Dict[float, np.ndarray]:
         """
@@ -226,6 +381,7 @@ class MultiFocusPCHIP:
         步长 1/((N-1)d) 与 fftfreq 的 1/(Nd) 不一致，导致传递函数与频谱频率错位、
         重建失真（z 变化时重建图几乎不变），从而使 PCHIP 聚焦失败。
         """
+        _t0 = time.time()
         scale = self.rcf_scale
         M_full, N_full = self._hologram.spectrum.shape
         M_crop = M_full // scale
@@ -254,11 +410,50 @@ class MultiFocusPCHIP:
             A = H * spectrum_cropped
             U = np.fft.ifft2(np.fft.ifftshift(A))
             result[z] = U
+        _elapsed = time.time() - _t0
+        print(
+            f"[PCHIP-Time] multi: batch reconstruct x{len(result)} planes: "
+            f"{_elapsed:.3f}s ({_elapsed / max(1, len(result)) * 1000:.1f}ms/plane)"
+        )
         return result
+
+    def _reconstruct_amplitude_batch(
+        self, z_values: List[float]
+    ) -> Dict[float, np.ndarray]:
+        """Return amplitude images; the GPU subclass overrides this to avoid complex D2H."""
+        return {
+            z: np.abs(U)
+            for z, U in self._reconstruct_complex_batch(z_values).items()
+        }
 
     def _batch_reconstruct(self, z_values: List[float]) -> Dict[float, np.ndarray]:
         """{z: 振幅图 |U|}（用于 YOLO 检测与最终展示，始终振幅，与 focus_field 无关）。"""
-        return {z: np.abs(U) for z, U in self._reconstruct_complex_batch(z_values).items()}
+        unique_z = []
+        seen = set()
+        for z in z_values:
+            key = float(z)
+            if key not in seen:
+                seen.add(key)
+                unique_z.append(key)
+
+        result: Dict[float, np.ndarray] = {}
+        missing: List[float] = []
+        for z in unique_z:
+            cached = self._amplitude_cache.get(z)
+            if cached is None:
+                missing.append(z)
+            else:
+                result[z] = cached
+        self._amplitude_cache_hits += len(unique_z) - len(missing)
+
+        if missing:
+            rebuilt = self._reconstruct_amplitude_batch(missing)
+            for z, amplitude in rebuilt.items():
+                key = float(z)
+                self._amplitude_cache[key] = amplitude
+                result[key] = amplitude
+            self._amplitude_cache_misses += len(missing)
+        return result
 
     def _batch_reconstruct_for_score(self, z_values: List[float]) -> Dict[float, np.ndarray]:
         """{z: 打分用图}（amplitude 或 sobolev_h1，按 focus_field）。
@@ -318,9 +513,104 @@ class MultiFocusPCHIP:
         y2 = min(h, y2 + margin)
         return image[y1:y2, x1:x2]
 
-    def _rcf_score_on_crop(self, crop: np.ndarray) -> float:
+    def _batch_reconstruct_amplitude_and_score(self, z_values: List[float]):
+        """一次复振幅重建同时得到展示用振幅图和 RCF 打分图。"""
+        if self.focus_field == 'amplitude':
+            amplitude_images = self._batch_reconstruct(z_values)
+            return amplitude_images, amplitude_images
+
+        complex_fields = self._reconstruct_complex_batch(z_values)
+        amplitude_images = {z: np.abs(U) for z, U in complex_fields.items()}
+        score_images = {
+            z: self._complex_to_focus_image(U) for z, U in complex_fields.items()
+        }
+        return amplitude_images, score_images
+
+    @staticmethod
+    def _image_to_uint8(image: np.ndarray) -> np.ndarray:
+        values = np.abs(image).astype(np.float32)
+        vmin = float(values.min())
+        vmax = float(values.max())
+        if vmax > vmin:
+            normalized = (values - vmin) / (vmax - vmin)
+        elif vmax > 0:
+            normalized = values / vmax
+        else:
+            normalized = np.zeros_like(values)
+        return (normalized * 255).astype(np.uint8)
+
+    @staticmethod
+    def _write_png(path: str, image: np.ndarray):
+        """兼容中文路径的 PNG 写入。"""
+        ok, encoded = cv2.imencode('.png', image)
+        if not ok:
+            raise IOError(f"Failed to encode PNG: {path}")
+        encoded.tofile(path)
+
+    def _save_particle_evaluation(self, particle_id: str, z: float,
+                                  amplitude_crop: np.ndarray, edge_image: np.ndarray):
+        if not self.save_details or self.save_details_root is None:
+            return
+
+        particle_dir = os.path.join(self.save_details_root, particle_id)
+        os.makedirs(particle_dir, exist_ok=True)
+        seq = self._detail_counts.get(particle_id, 0)
+        self._detail_counts[particle_id] = seq + 1
+
+        z_mm = float(z) / unit_mm
+        stem = f"{seq:03d}_z_{z_mm:+.6f}mm"
+        self._write_png(
+            os.path.join(particle_dir, f"{stem}_amplitude.png"),
+            self._image_to_uint8(amplitude_crop)
+        )
+        self._write_png(
+            os.path.join(particle_dir, f"{stem}_edge.png"),
+            edge_image
+        )
+
+    def _save_focus_score_curve(self, particle_id: str, finder: 'ParticlePeakFinder'):
+        if (not self.save_details or self.save_details_root is None
+                or len(finder.z_history) == 0):
+            return
+
+        particle_dir = os.path.join(self.save_details_root, particle_id)
+        os.makedirs(particle_dir, exist_ok=True)
+
+        z_um = np.asarray(finder.z_history, dtype=np.float64) / unit_um
+        scores = np.asarray(finder.score_history, dtype=np.float64)
+        order = np.argsort(z_um)
+
+        fig, ax = plt.subplots(figsize=(6.4, 4.0))
+        ax.plot(z_um[order], scores[order], 'o-', markersize=4, color='#0078D7',
+                label='Evaluated points')
+
+        surrogate = finder.build_surrogate()
+        if surrogate is not None:
+            z_dense = np.linspace(np.min(finder.z_history),
+                                  np.max(finder.z_history), 300)
+            try:
+                y_dense = surrogate(z_dense)
+                valid = np.isfinite(y_dense)
+                ax.plot(z_dense[valid] / unit_um, y_dense[valid], '-',
+                        linewidth=1.5, color='#2CA02C', label='PCHIP surrogate')
+            except Exception:
+                pass
+
+        best_idx = int(np.argmax(scores))
+        ax.plot(z_um[best_idx], scores[best_idx], 'r*', markersize=12,
+                label=f'Best z={z_um[best_idx]:.2f} um')
+        ax.set_xlabel('z (um)')
+        ax.set_ylabel('Focus Score')
+        ax.set_title(f'{particle_id} {self.score_method} Focus Score vs z')
+        ax.legend(fontsize=8)
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(os.path.join(particle_dir, 'focus_score_vs_z.png'), dpi=150)
+        plt.close(fig)
+
+    def _rcf_score_on_crop(self, crop: np.ndarray, return_edge: bool = False):
         """
-        对颗粒裁剪图做 RCF 推理，返回聚焦分数
+        按当前评分方法对颗粒裁剪振幅图打分。
 
         Parameters
         ----------
@@ -330,38 +620,71 @@ class MultiFocusPCHIP:
         Returns
         -------
         float
-            聚焦分数（亮度集中度）
+            聚焦分数
         """
-        # 缩放到 RCF 输入尺寸
-        h, w = crop.shape
-        h_small, w_small = max(1, h), max(1, w)
-        img_small = cv2.resize(crop, (w_small, h_small), interpolation=cv2.INTER_LINEAR)
-
-        # 归一化到 0-255 uint8
-        abs_v = np.abs(img_small)
-        if abs_v.max() > abs_v.min():
-            normalized = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
+        if self.score_method == 'Edge':
+            score, edge_image = self.scorer.score_with_edge(crop)
         else:
-            normalized = abs_v
-        img_uint8 = (normalized * 255).astype(np.uint8)
+            score = self.scorer.score(crop)
+            edge_image = None
+            if return_edge:
+                if self.edge_scorer is not None:
+                    _, edge_image = self.edge_scorer.score_with_edge(crop)
+                else:
+                    edge_image = self._fallback_edge_image(crop)
+        if return_edge:
+            return score, edge_image
+        return score
 
-        # RCF 推理
-        img_rgb = cv2.cvtColor(img_uint8, cv2.COLOR_GRAY2RGB).astype(np.float32)
-        img_np = prepare_image_PIL(img_rgb)  # (3, H, W)
-        img_tensor = torch.from_numpy(img_np).unsqueeze(0).to(self.device)
+    @staticmethod
+    def _fallback_edge_image(crop: np.ndarray) -> np.ndarray:
+        """无边缘模型时用于保存的梯度幅值可视化。"""
+        gray = np.abs(crop).astype(np.float32)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        magnitude = cv2.magnitude(gx, gy)
+        vmax = float(magnitude.max())
+        if vmax > 0:
+            magnitude = magnitude / vmax
+        return np.clip(magnitude * 255.0, 0, 255).astype(np.uint8)
 
-        with torch.no_grad():
-            results = self.rcfModel(img_tensor)
-            result = torch.squeeze(results[-1].detach()).cpu().numpy()
+    @staticmethod
+    def _build_yolo_stack(plane_images: Dict[float, np.ndarray]) -> np.ndarray:
+        """Convert amplitude planes to the uint8 (H, W, N) YOLO input stack."""
+        z_list = sorted(plane_images.keys())
+        if not z_list:
+            return np.empty((0, 0, 0), dtype=np.uint8)
+        first = np.asarray(plane_images[z_list[0]])
+        height, width = first.shape[:2]
+        stack = np.empty((height, width, len(z_list)), dtype=np.uint8)
+        work = np.empty((height, width), dtype=np.float32)
+        for idx, z in enumerate(z_list):
+            image = np.asarray(plane_images[z])
+            if image.shape[:2] != (height, width):
+                raise ValueError(
+                    f"Plane shape mismatch: expected {(height, width)}, "
+                    f"got {image.shape[:2]}"
+                )
+            np.abs(image, out=work, casting='unsafe')
+            vmin = float(work.min())
+            vmax = float(work.max())
+            if vmax > vmin:
+                np.subtract(work, vmin, out=work)
+                np.divide(work, vmax - vmin, out=work)
+            np.multiply(work, 255.0, out=work)
+            np.copyto(stack[:, :, idx], work, casting='unsafe')
+        return stack
 
-        # 聚焦分数
-        # 【注意】避免在 GPU 计算流程中执行磁盘 I/O，可能引发时序问题
-        result_pil = Image.fromarray((result * 255).astype(np.uint8))
-        # result_pil.save(r'E:\Projects\HoloLabV1\tmp\rcf_results\{:.4f}.png'.format(time.time()))
-        concentration = calculate_brightness_concentration(np.array(result_pil))
-        return concentration
+    def _batch_reconstruct_initial(self, z_values: List[float]):
+        """Stage-1 reconstruct, also returning the YOLO uint8 input stack."""
+        images = self._batch_reconstruct(z_values)
+        return images, self._build_yolo_stack(images)
 
-    def _run_yolo_sort_on_planes(self, plane_images: Dict[float, np.ndarray]) -> Dict[str, Dict]:
+    def _run_yolo_sort_on_planes(
+        self,
+        plane_images: Dict[float, np.ndarray],
+        prepared_stack=None,
+    ) -> Dict[str, Dict]:
         """
         在多个 z 平面上运行 YOLO+SORT，建立颗粒轨迹
 
@@ -373,22 +696,14 @@ class MultiFocusPCHIP:
         Returns
         -------
         dict
-            {particle_id: {'stacks': [...], 'positions': [...], 'bboxes': [...]}}
+            {particle_id: {'positions': (x1, y1, x2, y2)}}
         """
         # 将每个平面的图像转为 uint8 用于 YOLO 检测
         z_list = sorted(plane_images.keys())
-        image_stack_list = []
-        for z in z_list:
-            img = plane_images[z]
-            abs_v = np.abs(img)
-            if abs_v.max() > abs_v.min():
-                normalized = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
-            else:
-                normalized = abs_v
-            image_stack_list.append((normalized * 255).astype(np.uint8))
-
-        # 拼成 stack: (H, W, num_planes)
-        image_stack = np.stack(image_stack_list, axis=2)
+        if prepared_stack is not None:
+            image_stack = prepared_stack
+        else:
+            image_stack = self._build_yolo_stack(plane_images)
 
         # 用卡尔曼追踪
         mot_tracker = Sort(max_age=15, min_hits=3, iou_threshold=0.3, distance_threshold=30)
@@ -401,16 +716,15 @@ class MultiFocusPCHIP:
             device=self.device
         )
 
-        stacks, stacks_ori, names, positions = tracker.get_stacks(get_position=True)
+        stacks, stacks_ori, names, positions = tracker.get_stacks(
+            get_position=True, positions_only=True
+        )
 
         # 整理结果
         particles = {}
-        for i, (stack, stack_ori, pos) in enumerate(zip(stacks, stacks_ori, positions)):
+        for i, pos in enumerate(positions):
             particle_id = f"particle_{i}"
-            # stack 是 (num_planes, H_crop, W_crop) 格式
-            # 但我们需要每个平面的裁剪图对应到原始全尺寸坐标
             particles[particle_id] = {
-                'stacks': [stack[j] for j in range(len(stack))],
                 'positions': pos,  # (x1, y1, x2, y2) 在缩放尺寸上的坐标（对应重建图尺寸）
             }
 
@@ -436,16 +750,30 @@ class MultiFocusPCHIP:
             indices = np.linspace(0, self.z_num - 1, self.initial_global_planes, dtype=int)
             init_z = self.z_array[indices]
 
-        # 批量重建初始平面（振幅图，用于 YOLO 检测与最终展示）
-        init_images = self._batch_reconstruct(init_z.tolist())
-        # 打分用图：sobolev_h1 模式额外重建复振幅梯度图；amplitude 模式直接复用振幅图
-        if self.focus_field == 'sobolev_h1':
-            init_score_images = self._batch_reconstruct_for_score(init_z.tolist())
+        # 一次重建同时得到振幅图和打分图（amplitude 模式两者相同）
+        _t0 = time.time()
+        init_yolo_stack = None
+        if self.score_method == 'Edge' and self.focus_field != 'amplitude':
+            init_images, init_score_images = self._batch_reconstruct_amplitude_and_score(
+                init_z.tolist()
+            )
         else:
+            init_images, init_yolo_stack = self._batch_reconstruct_initial(
+                init_z.tolist()
+            )
             init_score_images = init_images
+        print(
+            f"[PCHIP-Time] multi: stage1 initial reconstruct "
+            f"x{len(init_z)} planes: {time.time() - _t0:.3f}s"
+        )
 
         # YOLO+SORT 建立轨迹
-        particles, init_z_list = self._run_yolo_sort_on_planes(init_images)
+        _t0 = time.time()
+        particles, init_z_list = self._run_yolo_sort_on_planes(
+            init_images, prepared_stack=init_yolo_stack
+        )
+        del init_yolo_stack
+        print(f"[PCHIP-Time] multi: stage1 YOLO+SORT: {time.time() - _t0:.3f}s")
         print(f"  Detected {len(particles)} particles")
         if len(particles) == 0:
             print("[MultiFocusPCHIP] No particles detected, aborting.")
@@ -463,6 +791,7 @@ class MultiFocusPCHIP:
                 particle_id=pid,
                 z_range=(self.z_start, self.z_end),
                 max_evals=self.max_evals_per_particle,
+                convergence_threshold=self.convergence_threshold,
             )
             particle_finders[pid] = finder
 
@@ -471,20 +800,81 @@ class MultiFocusPCHIP:
         # positions 是 (x1, y1, x2, y2) 在初始各平面的位置
         particle_kalman_states = {}  # 简化：直接用最近位置作为预测
 
-        # 对初始平面：从重建图像中裁剪颗粒子图 → RCF 评分
-        for z in init_z_list:
-            full_img = init_score_images[z]
+        # 对初始平面：从重建图像中裁剪颗粒子图 → 评分
+        _t0 = time.time()
+        score_source_images = init_score_images if self.score_method == 'Edge' else init_images
+        if self.score_method == 'Edge' and not self.save_details:
+            # 同一颗粒在各初始平面的 crop 尺寸一致，可整批送入边缘模型。
             for pid, pdata in particles.items():
                 pos = pdata['positions']
-                crop = self._crop_particle(full_img, pos, margin=self.crop_margin)
-                score = self._rcf_score_on_crop(crop)
-                particle_finders[pid].add_evaluation(z, score)
+                crops = [
+                    self._crop_particle(score_source_images[z], pos, margin=self.crop_margin)
+                    for z in init_z_list
+                ]
+                scores = self.scorer.score_batch(crops, batch_size=len(crops))
+                for z, score in zip(init_z_list, scores):
+                    particle_finders[pid].add_evaluation(z, score)
+        else:
+            for z in init_z_list:
+                full_amplitude = init_images[z]
+                full_img = score_source_images[z]
+                if self.score_method == 'Edge':
+                    z_requests = []
+                    for pid, pdata in particles.items():
+                        pos = pdata['positions']
+                        crop = self._crop_particle(
+                            full_img, pos, margin=self.crop_margin
+                        )
+                        z_requests.append((pid, pos, crop))
+                    scores, edges = self.scorer.score_batch(
+                        [req[2] for req in z_requests],
+                        batch_size=len(z_requests),
+                        return_edge=True,
+                    )
+                    for (pid, pos, _crop), score, edge_image in zip(
+                        z_requests, scores, edges
+                    ):
+                        particle_finders[pid].add_evaluation(z, score)
+                        amplitude_crop = self._crop_particle(
+                            full_amplitude, pos, margin=self.crop_margin
+                        )
+                        self._save_particle_evaluation(pid, z, amplitude_crop, edge_image)
+                else:
+                    for pid, pdata in particles.items():
+                        pos = pdata['positions']
+                        crop = self._crop_particle(
+                            full_img, pos, margin=self.crop_margin
+                        )
+                        if self.save_details:
+                            score, edge_image = self._rcf_score_on_crop(
+                                crop, return_edge=True
+                            )
+                        else:
+                            score = self._rcf_score_on_crop(
+                                crop, return_edge=False
+                            )
+                            edge_image = None
+                        particle_finders[pid].add_evaluation(z, score)
+                        if self.save_details:
+                            amplitude_crop = self._crop_particle(
+                                full_amplitude, pos, margin=self.crop_margin
+                            )
+                            self._save_particle_evaluation(
+                                pid, z, amplitude_crop, edge_image
+                            )
+        print(
+            f"[PCHIP-Time] multi: stage2 initial scoring "
+            f"({len(particles)} particles x {len(init_z_list)} planes): "
+            f"{time.time() - _t0:.3f}s"
+        )
 
         # ======================
         # 阶段 3：迭代 PCHIP 搜索
         # ======================
 
+        _round_total_start = time.time()
         for round_idx in range(self.max_pchip_rounds):
+            _t_round = time.time()
             # 收集所有颗粒建议的新 z
             requested_z: Set[float] = set()
             particle_request_map: Dict[float, List[str]] = {}  # z → [particle_ids]
@@ -504,11 +894,60 @@ class MultiFocusPCHIP:
             if not requested_z:
                 break
 
-            # 批量重建请求的 z 平面（打分用图：amplitude 或 sobolev_h1）
-            new_images = self._batch_reconstruct_for_score(list(requested_z))
+            # 批量重建请求的 z 平面：同时保留振幅图与打分图
+            _t_recon = time.time()
+            if self.score_method == 'Edge':
+                new_amplitudes, new_images = self._batch_reconstruct_amplitude_and_score(
+                    list(requested_z)
+                )
+            else:
+                new_amplitudes = self._batch_reconstruct(list(requested_z))
+                new_images = new_amplitudes
+            _t_recon = time.time() - _t_recon
 
-            # 对每个请求的平面：用卡尔曼预测位置 → 局部裁剪 → RCF 评分
-            for z, full_img in new_images.items():
+            # 对每个请求的平面：用卡尔曼预测位置 → 局部裁剪 → 评分
+            _t_score = time.time()
+            score_source_images = new_images if self.score_method == 'Edge' else new_amplitudes
+            edge_batch_scores = None
+            edge_batch_edges = None
+            edge_batch_crops = None
+            if self.score_method == 'Edge':
+                edge_batch_keys = []
+                edge_batch_crop_list = []
+                for z, full_img in score_source_images.items():
+                    for pid in particle_request_map.get(z, []):
+                        pos = particles[pid]['positions']
+                        crop = self._crop_particle(
+                            full_img, pos, margin=self.crop_margin
+                        )
+                        edge_batch_keys.append((z, pid))
+                        edge_batch_crop_list.append(crop)
+                if self.save_details:
+                    batch_scores, batch_edges = self.scorer.score_batch(
+                        edge_batch_crop_list,
+                        batch_size=len(edge_batch_crop_list),
+                        return_edge=True,
+                    )
+                else:
+                    batch_scores = self.scorer.score_batch(
+                        edge_batch_crop_list,
+                        batch_size=len(edge_batch_crop_list),
+                    )
+                    batch_edges = [None] * len(edge_batch_crop_list)
+                edge_batch_scores = {
+                    key: score
+                    for key, score in zip(edge_batch_keys, batch_scores)
+                }
+                edge_batch_edges = {
+                    key: edge
+                    for key, edge in zip(edge_batch_keys, batch_edges)
+                }
+                edge_batch_crops = {
+                    key: crop
+                    for key, crop in zip(edge_batch_keys, edge_batch_crop_list)
+                }
+            for z, full_img in score_source_images.items():
+                full_amplitude = new_amplitudes[z]
                 for pid in particle_request_map.get(z, []):
                     pdata = particles[pid]
 
@@ -518,10 +957,49 @@ class MultiFocusPCHIP:
                     predicted_pos = pos  # TODO: 用真正的卡尔曼预测
 
                     # 局部裁剪计算清晰度
-                    crop = self._crop_particle(full_img, predicted_pos, margin=self.crop_margin)
-                    score = self._rcf_score_on_crop(crop)
+                    if edge_batch_crops is not None:
+                        crop = edge_batch_crops[(z, pid)]
+                    else:
+                        crop = self._crop_particle(
+                            full_img, predicted_pos, margin=self.crop_margin
+                        )
+                    if edge_batch_scores is not None:
+                        score = edge_batch_scores[(z, pid)]
+                        edge_image = edge_batch_edges[(z, pid)]
+                    elif self.save_details:
+                        score, edge_image = self._rcf_score_on_crop(crop, return_edge=True)
+                    else:
+                        score = self._rcf_score_on_crop(crop, return_edge=False)
+                        edge_image = None
 
                     particle_finders[pid].add_evaluation(z, score)
+                    if self.save_details:
+                        amplitude_crop = self._crop_particle(
+                            full_amplitude, predicted_pos, margin=self.crop_margin
+                        )
+                        self._save_particle_evaluation(pid, z, amplitude_crop, edge_image)
+            _t_score = time.time() - _t_score
+            print(
+                f"[PCHIP-Time] multi: round {round_idx + 1}: "
+                f"planes={len(requested_z)} | recon={_t_recon:.3f}s "
+                f"| score={_t_score:.3f}s | total={time.time() - _t_round:.3f}s"
+            )
+
+        print(
+            f"[PCHIP-Time] multi: stage3 search rounds total: "
+            f"{time.time() - _round_total_start:.3f}s"
+        )
+        print(
+            f"[PCHIP-Time] multi: amplitude cache hits={self._amplitude_cache_hits} "
+            f"misses={self._amplitude_cache_misses} size={len(self._amplitude_cache)}"
+        )
+
+        _t0 = time.time()
+        if self.save_details:
+            for pid, finder in particle_finders.items():
+                self._save_focus_score_curve(pid, finder)
+        if self.save_details:
+            print(f"[PCHIP-Time] multi: save details: {time.time() - _t0:.3f}s")
 
         # ======================
         # 阶段 4：输出最终结果
@@ -530,6 +1008,7 @@ class MultiFocusPCHIP:
         # YOLO+SORT 检测到的位置 coordinates 也对应这个缩放尺寸（因为 YOLO 运行在缩放图上）。
         # 因此最终输出时采用方案：在缩放尺寸下拼接，最后统一 resize 回全尺寸。
 
+        _t0 = time.time()
         scale = self.rcf_scale
         h_full, w_full = self._hologram.hologram.shape[:2]
         h_small, w_small = h_full // scale, w_full // scale
@@ -581,6 +1060,7 @@ class MultiFocusPCHIP:
 
         # resize 回全尺寸
         self.focusing = cv2.resize(focusing_small, (w_full, h_full), interpolation=cv2.INTER_LINEAR)
+        print(f"[PCHIP-Time] multi: stage4 final fusion: {time.time() - _t0:.3f}s")
 
         # Sobolev H¹ 版本（仅在 sobolev_h1 模式下生成，可选查看）
         self.focusing_sobolev = None
@@ -606,6 +1086,7 @@ class MultiFocusPCHIP:
                                                 interpolation=cv2.INTER_LINEAR)
 
         elapsed = time.time() - start_time
+        print(f"[PCHIP-Time] multi: TOTAL {elapsed:.3f}s")
         self._hologram.status_msg = (
             f"Multi PCHIP Focus Done. "
             f"{len(particle_finders)} particles, "
@@ -632,13 +1113,10 @@ class MultiFocusPCHIP_GPU(MultiFocusPCHIP):
     """
     _use_gpu = True
 
-    def _reconstruct_complex_batch(self, z_values: List[float]) -> Dict[float, np.ndarray]:
-        """
-        PyTorch 批量角谱重建，返回 {z: 复振幅场 U(numpy complex)}。
-        批量 FFT 在 GPU 完成；振幅图(_batch_reconstruct)与打分图(_batch_reconstruct_for_score)
-        由基类 numpy 逻辑从 U 派生，Sobolev 仅在打分时使用。
-        """
-        # 频谱裁剪（与原始逻辑一致）
+    def _ensure_gpu_reconstruction_cache(self):
+        if getattr(self, '_gpu_spectrum', None) is not None:
+            return
+
         scale = self.rcf_scale
         M_full, N_full = self._hologram.spectrum.shape
         M_crop = M_full // scale
@@ -649,46 +1127,142 @@ class MultiFocusPCHIP_GPU(MultiFocusPCHIP):
             M_start:M_start + M_crop, N_start:N_start + N_crop
         ]
 
-        # 转为 PyTorch tensor (complex64 保持精度，设备与模型一致)
-        spectrum = torch.as_tensor(spectrum_cropped, device=self.device, dtype=torch.complex64)
-
-        # 缩放后的像素尺寸
+        self._gpu_spectrum = torch.as_tensor(
+            spectrum_cropped, device=self.device, dtype=torch.complex64
+        )
         pixel_size_scaled = self.pixel_size * scale
-        wavelength = self.wavelength
-
-        M, N = spectrum.shape
-
-        # 生成频率坐标（与 CPU 版一致：fftshift(fftfreq)）
-        fft_x = torch.fft.fftshift(torch.fft.fftfreq(N, d=pixel_size_scaled, device=self.device))
-        fft_y = torch.fft.fftshift(torch.fft.fftfreq(M, d=pixel_size_scaled, device=self.device))
+        M, N = self._gpu_spectrum.shape
+        fft_x = torch.fft.fftshift(
+            torch.fft.fftfreq(N, d=pixel_size_scaled, device=self.device)
+        )
+        fft_y = torch.fft.fftshift(
+            torch.fft.fftfreq(M, d=pixel_size_scaled, device=self.device)
+        )
         fft_mesh_x, fft_mesh_y = torch.meshgrid(fft_x, fft_y, indexing='xy')
-        fft_squa = fft_mesh_x ** 2 + fft_mesh_y ** 2
+        self._gpu_fft_squa = fft_mesh_x ** 2 + fft_mesh_y ** 2
+        self._gpu_k0 = 2 * torch.pi / self.wavelength
+        self._gpu_fft_phase_base = (
+            -torch.pi * self.wavelength
+        ) * self._gpu_fft_squa
+        self._gpu_phase_ones = torch.ones_like(self._gpu_fft_squa)
 
-        # 去重并排序 z 值
+    def _propagate_complex_batch(self, z_values: List[float]):
+        self._ensure_gpu_reconstruction_cache()
+        if getattr(self, '_gpu_fft_phase_base', None) is None:
+            self._gpu_fft_phase_base = (
+                -torch.pi * self.wavelength
+            ) * self._gpu_fft_squa
+            self._gpu_phase_ones = torch.ones_like(self._gpu_fft_squa)
         z_unique = sorted(set(z_values))
+        if not z_unique:
+            return z_unique, None
         z_tensor = torch.tensor(z_unique, device=self.device, dtype=torch.float32)
 
-        # 传播核: H = exp(j*2π/λ*z) * exp(-j*π*λ*z*(fx^2+fy^2))
-        k0 = 2 * torch.pi / wavelength
-        phase1 = k0 * z_tensor[:, None, None]                     # (num_z, 1, 1)
-        phase2 = -torch.pi * wavelength * z_tensor[:, None, None] * fft_squa[None, :, :]
-        H = torch.exp(1j * (phase1 + phase2))
+        with torch.no_grad():
+            phase = (
+                z_tensor[:, None, None] * self._gpu_fft_phase_base[None, :, :]
+                + (self._gpu_k0 * z_tensor)[:, None, None]
+            )
+            H = torch.polar(
+                self._gpu_phase_ones.expand_as(phase), phase
+            )
+            A = H * self._gpu_spectrum[None, :, :]
+            A_shifted = torch.fft.ifftshift(A, dim=(-2, -1))
+            U = torch.fft.ifft2(A_shifted, dim=(-2, -1))
+        return z_unique, U
 
-        # 批量重建
-        A = H * spectrum[None, :, :]                               # (num_z, M, N)
-        # 注意: PyTorch 的 ifft2 期望输入形状为 (..., M, N)，dim=(-2,-1) 默认正确
-        # 先 ifftshift 再 ifft2
-        A_shifted = torch.fft.ifftshift(A, dim=(-2, -1))          # 将零频移到中心
-        U = torch.fft.ifft2(A_shifted, dim=(-2, -1))              # 复数场
+    def _reconstruct_amplitude_batch(
+        self, z_values: List[float]
+    ) -> Dict[float, np.ndarray]:
+        _t0 = time.time()
+        z_unique, U = self._propagate_complex_batch(z_values)
+        if not z_unique:
+            return {}
 
-        # 确保所有计算完成后再取数据
+        with torch.no_grad():
+            amplitude = torch.abs(U)
         if self.device.type == 'cuda':
             torch.cuda.synchronize()
-        U_cpu = U.detach().cpu().numpy()
+        _t_compute = time.time() - _t0
+        _t0 = time.time()
+        amplitude_cpu = amplitude.detach().cpu().numpy()
+        _t_transfer = time.time() - _t0
+        del U, amplitude
+        print(
+            f"[PCHIP-Time] multi: GPU batch reconstruct x{len(z_unique)} planes: "
+            f"compute={_t_compute:.3f}s | d2h={_t_transfer:.3f}s"
+        )
+        return {z: amplitude_cpu[i] for i, z in enumerate(z_unique)}
 
-        # 清理显存
-        del spectrum, H, A, A_shifted, U
+    def _batch_reconstruct_initial(self, z_values: List[float]):
+        """Stage-1 path: normalize YOLO input on GPU, keep uint8 stack on GPU."""
+        unique_z = []
+        seen = set()
+        for z in z_values:
+            key = float(z)
+            if key not in seen:
+                seen.add(key)
+                unique_z.append(key)
+
+        if any(z in self._amplitude_cache for z in unique_z):
+            return super()._batch_reconstruct_initial(unique_z)
+
+        _t0 = time.time()
+        z_unique, U = self._propagate_complex_batch(unique_z)
+        if not z_unique:
+            return {}, None
+
+        with torch.no_grad():
+            amplitude = torch.abs(U)
+            mins = amplitude.amin(dim=(1, 2), keepdim=True)
+            maxs = amplitude.amax(dim=(1, 2), keepdim=True)
+            span = maxs - mins
+            safe_span = torch.where(span > 0, span, torch.ones_like(span))
+            norm = torch.where(
+                span > 0,
+                (amplitude - mins) / safe_span,
+                amplitude,
+            )
+            yolo_u8 = (norm * 255.0).to(torch.uint8)
+            yolo_stack = yolo_u8.permute(1, 2, 0).contiguous()
         if self.device.type == 'cuda':
-            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+        _t_compute = time.time() - _t0
+        _t0 = time.time()
+        amplitude_cpu = amplitude.detach().cpu().numpy()
+        _t_transfer = time.time() - _t0
+        del U, amplitude, mins, maxs, span, safe_span, norm, yolo_u8
+        print(
+            f"[PCHIP-Time] multi: GPU batch reconstruct x{len(z_unique)} planes: "
+            f"compute={_t_compute:.3f}s | d2h={_t_transfer:.3f}s"
+        )
+        result = {}
+        for i, z in enumerate(z_unique):
+            amplitude_plane = amplitude_cpu[i]
+            self._amplitude_cache[float(z)] = amplitude_plane
+            result[float(z)] = amplitude_plane
+        self._amplitude_cache_misses += len(z_unique)
+        return result, yolo_stack
 
+    def _reconstruct_complex_batch(self, z_values: List[float]) -> Dict[float, np.ndarray]:
+        """
+        PyTorch 批量角谱重建，返回 {z: 复振幅场 U(numpy complex)}。
+        仅 Sobolev 等确实需要复振幅的路径使用此方法。
+        """
+        _t0 = time.time()
+        z_unique, U = self._propagate_complex_batch(z_values)
+        if not z_unique:
+            return {}
+
+        if self.device.type == 'cuda':
+            torch.cuda.synchronize()
+        _t_compute = time.time() - _t0
+        _t0 = time.time()
+        U_cpu = U.detach().cpu().numpy()
+        _t_transfer = time.time() - _t0
+        del U
+        print(
+            f"[PCHIP-Time] multi: GPU batch reconstruct x{len(z_unique)} planes: "
+            f"compute={_t_compute:.3f}s | d2h={_t_transfer:.3f}s"
+        )
         return {z: U_cpu[i] for i, z in enumerate(z_unique)}

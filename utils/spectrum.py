@@ -10,6 +10,7 @@ from matplotlib.widgets import RectangleSelector
 from scipy.ndimage import center_of_mass
 # import cupy as cp
 import torch
+from common.timing import timer_start, timer_print
 
 class Spectrum:
     def __init__(self, hologram=None, config=None):
@@ -35,9 +36,14 @@ class Spectrum:
         self._config   = config
 
     def run(self):
+        _t_total = timer_start()
+
+        _t = timer_start()
         self.spectrum_raw = self.Get_Spectrum()
+        timer_print("spectrum", "fft", _t)
 
         '''Inline / Off-Axis'''
+        _t = timer_start()
         if self.holo_type == 'Inline':
             # Inline 类型直接使用 spectrum_raw
             self.spectrum = self.spectrum_raw
@@ -53,8 +59,12 @@ class Spectrum:
                 self.move_ROI_to_center()
             else:
                 raise ValueError(f"Unknown spectrum method: {self.method}")
+        timer_print("spectrum", "roi", _t)
 
+        _t = timer_start()
         self.modify_hologram_and_config()
+        timer_print("spectrum", "update", _t)
+        timer_print("spectrum", "total", _t_total)
 
     def modify_hologram_and_config(self):
         # 更新 hologram 对象
@@ -96,7 +106,12 @@ class Spectrum:
         self.spectrum = new_spectrum
 
     def Get_Spectrum(self):
-        return np.fft.fftshift(np.fft.fft2(self.hologram))
+        # GPU 加速：np.fft.fft2(complex128, 4096×4508) 约 1.2-1.6s → torch.fft.fft2(complex64) 约 0.05-0.1s
+        # 输出 fftshift 后的 complex64 numpy；下游 Auto_Define / Reconstruction(ifftshift+ifft2) / _show(abs) 均兼容
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        holo_t = torch.as_tensor(self.hologram, device=device).to(torch.complex64)
+        spec_t = torch.fft.fftshift(torch.fft.fft2(holo_t))
+        return spec_t.cpu().numpy()
 
     def Get_Spectrum_Manual_Select(self):
         fig, ax = plt.subplots(figsize=(7, 7))
@@ -156,16 +171,20 @@ class Spectrum:
         return mask
 
     def Get_Spectrum_Auto_Define(self):
-        magnitude = np.abs(self.spectrum_raw)
-        log_magnitude = np.log1p(magnitude)
+        # GPU 加速：abs/log1p/mask/argmax 全在 GPU，只回传峰值坐标（省 CPU 大数组多趟运算）
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        spec_t = torch.as_tensor(self.spectrum_raw, device=device, dtype=torch.complex64)
+        log_t = torch.log1p(torch.abs(spec_t))
 
-        h, w = log_magnitude.shape
-        mask = np.ones_like(log_magnitude)
+        h, w = log_t.shape
+        mask = torch.ones_like(log_t)
         cx, cy = w // 2, h // 2
         mask[cy - 20:cy + 20, cx - 20:cx + 20] = 0
-        masked = log_magnitude * mask
+        masked = log_t * mask
 
-        y_peak, x_peak = np.unravel_index(np.argmax(masked), masked.shape)
+        flat_idx = torch.argmax(masked)
+        y_peak = (flat_idx // w).item()
+        x_peak = (flat_idx % w).item()
 
         self.roi_center_x = x_peak
         self.roi_center_y = y_peak
@@ -175,6 +194,7 @@ class Spectrum:
         x1 = x0 + self.roi_width
         y1 = y0 + self.roi_height
 
+        # ROI 截取（CPU，小区域拷贝）
         mask = np.zeros_like(self.spectrum_raw, dtype=self.spectrum_raw.dtype)
         mask[y0:y1, x0:x1] = self.spectrum_raw[y0:y1, x0:x1]
         return mask

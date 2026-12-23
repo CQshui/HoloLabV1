@@ -32,8 +32,12 @@ from scipy.optimize import minimize_scalar
 from typing import Callable, Optional, Tuple, List, Dict, Any
 
 from utils.utils_for_focusing.rcf.data_loader import prepare_image_PIL
-from utils.utils_for_focusing.rcf.models.RCF import RCF
-from utils.utils_for_focusing.rcf.rcf_predict import calculate_brightness_concentration
+from utils.utils_for_focusing.rcf.models.model_loader import (
+    get_selected_focus_model,
+    load_selected_focus_model,
+    resolve_focus_model_path,
+)
+from utils.focus_score import ParticleFocusScorer, normalize_score_method
 
 
 # ====================================================================
@@ -383,6 +387,7 @@ class FastFocusPCHIP:
 
     _rcf_model_loaded = False
     _rcf_model = None
+    _rcf_model_key = None
     _use_gpu = False  # CPU 版全程 CPU；GPU 子类覆盖为 True
 
     def __init__(self, hologram: Hologram, config: HoloConfig,
@@ -408,6 +413,13 @@ class FastFocusPCHIP:
         # 自动融合振幅梯度与相位梯度，聚焦面处相位变化剧烈 → 得分更高。
         self.focus_field = config.fast_focus.get('focus_field', 'amplitude')
         self.gamma = config.fast_focus.get('gamma', 0.99)
+        self.score_method = normalize_score_method(
+            config.fast_focus.get('metric', config.focusing.get('score_method', 'Edge'))
+        )
+        self.eigen_k_percent = float(config.fast_focus.get(
+            'eigen_k_percent', config.focusing.get('eigen_k_percent', 0.01)))
+        self.gaussian_sigma = float(config.fast_focus.get(
+            'gaussian_sigma', config.focusing.get('gaussian_sigma', 1.0)))
 
         # 设备：CPU 版全程 CPU，GPU 版强制 cuda，均不读 config.focusing['device']，
         # 避免为切 CPU 版而改 focusing.device 时把 GPU 版也拖到 CPU。
@@ -416,18 +428,35 @@ class FastFocusPCHIP:
         else:
             self.device = torch.device('cpu')
 
-        # RCF 模型加载
-        if rcf_model is not None:
-            self.rcf_model = rcf_model
-        elif not FastFocusPCHIP._rcf_model_loaded:
-            self.rcf_model = self._load_rcf_model()
-            FastFocusPCHIP._rcf_model = self.rcf_model
-            FastFocusPCHIP._rcf_model_loaded = True
-        else:
-            self.rcf_model = FastFocusPCHIP._rcf_model
+        # 边缘模型加载（仅 Edge 评分需要；Eigen/GoG/ToG 直接作用于振幅图）
+        _t_model = time.time()
+        self.edge_model = get_selected_focus_model(config)
+        self.rcf_model_path = resolve_focus_model_path(config)
+        self.rcf_model = None
+        if self.score_method == 'Edge':
+            model_key = (self.edge_model, os.path.abspath(self.rcf_model_path), str(self.device))
+            if rcf_model is not None:
+                self.rcf_model = rcf_model
+            elif not FastFocusPCHIP._rcf_model_loaded or FastFocusPCHIP._rcf_model_key != model_key:
+                self.rcf_model = self._load_rcf_model()
+                FastFocusPCHIP._rcf_model = self.rcf_model
+                FastFocusPCHIP._rcf_model_loaded = True
+                FastFocusPCHIP._rcf_model_key = model_key
+            else:
+                self.rcf_model = FastFocusPCHIP._rcf_model
 
-        self.rcf_model.to(self.device)
-        self.rcf_model.eval()
+            self.rcf_model.to(self.device)
+            self.rcf_model.eval()
+        print(f"[PCHIP-Time] model load/prepare: {time.time() - _t_model:.3f}s")
+
+        self.scorer = ParticleFocusScorer(
+            method=self.score_method,
+            device=self.device,
+            edge_model=self.rcf_model,
+            eigen_k_percent=self.eigen_k_percent,
+            gaussian_sigma=self.gaussian_sigma,
+        )
+        self.scorer.timing = True
 
         # 预计算结果
         self._optimal_z: Optional[float] = None
@@ -436,16 +465,13 @@ class FastFocusPCHIP:
         self._metric_history: List[float] = []
 
         # 频谱相关预计算
+        _t_freq = time.time()
         self._precompute_frequency()
+        print(f"[PCHIP-Time] frequency precompute: {time.time() - _t_freq:.3f}s")
 
     def _load_rcf_model(self):
         """加载 RCF 模型"""
-        rcf_model = RCF(self.device)
-        rcf_model.to(self.device)
-        rcf_path = self._config.focusing['rcf_model_path']
-        checkpoint = torch.load(rcf_path, map_location=self.device)
-        rcf_model.load_state_dict(checkpoint['state_dict'])
-        return rcf_model
+        return load_selected_focus_model(self._config, self.device)
 
     def _precompute_frequency(self):
         """预计算频域网格，并对频谱做低频裁剪以加速重建"""
@@ -540,34 +566,24 @@ class FastFocusPCHIP:
 
     def _rcf_predict_single(self, amplitude: np.ndarray) -> Tuple[float, np.ndarray]:
         """
-        对单张振幅图做 RCF 边缘预测。
+        兼容旧接口：对单张已归一化振幅图做统一评分。
 
         Returns
         -------
         (concentration, edge_map)
             concentration: 聚焦分数（边缘亮度集中度）
-            edge_map: RCF 边缘响应图 (H, W) float [0,1]，缩略图尺寸
+            edge_map: 边缘响应图 (H, W) float [0,1]；直接指标返回 None
         """
-        # 1. 准备输入：灰度图 → RGB 三通道，转为 float32
-        img_rgb = cv2.cvtColor(amplitude, cv2.COLOR_GRAY2RGB).astype(np.float32)
-        img_np = prepare_image_PIL(img_rgb)  # (3, H, W), float32 numpy array
-        img_tensor = torch.from_numpy(img_np).unsqueeze(0).to(self.device)  # (1, 3, H, W)
-
-        # 2. RCF 推理
-        with torch.no_grad():
-            results = self.rcf_model(img_tensor)
-            edge_map = torch.squeeze(results[-1].detach()).cpu().numpy()
-
-        # 3. 计算亮度集中度
-        edge_uint8 = (edge_map * 255).astype(np.uint8)
-        result_pil = Image.fromarray(edge_uint8)
-        concentration = calculate_brightness_concentration(np.array(result_pil))
-
-        return concentration, edge_map
+        concentration, edge_uint8 = self.scorer.score_with_edge(
+            amplitude, normalize_to_uint8=False
+        )
+        if edge_uint8 is None:
+            return concentration, None
+        return concentration, edge_uint8.astype(np.float32) / 255.0
 
     def _evaluate_at_z(self, z: float, scale=None) -> float:
         """
-        在给定 z 处重建 + RCF 边缘预测 + 计算聚焦分数
+        在给定 z 处重建 + 按当前评分方法计算聚焦分数
 
         Parameters
         ----------
@@ -581,25 +597,35 @@ class FastFocusPCHIP:
         float
             负聚焦分数（PeakFinder 默认 target='min'，所以返回负值）
         """
-        # 1. 单截面重建（打分用图：amplitude 或 sobolev_h1，按 focus_field）
-        image = self._propagate_for_score(z)
-
-        # 2. 归一化到 [0,1] 供 RCF 使用
-        abs_v = np.abs(image)
-        if abs_v.max() > abs_v.min():
-            normalized = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
+        _t0 = time.time()
+        # 1. 单截面重建。Edge 评分可使用 focus_field（amplitude/sobolev_h1）；
+        #    Eigen/GoG/ToG 按定义直接作用于振幅图 |U|。
+        complex_field = self._propagate_complex(z)
+        _t_prop = time.time() - _t0
+        _t0 = time.time()
+        if self.scorer.uses_edge_model:
+            image = self._complex_to_focus_image(complex_field)
         else:
-            normalized = abs_v
-        img_uint8 = (normalized * 255).astype(np.uint8)
+            image = np.abs(complex_field)
+        _t_field = time.time() - _t0
 
-        # 3. RCF 边缘预测 + 计算聚焦分数
-        concentration, _ = self._rcf_predict_single(img_uint8)
+        # 2. 统一评分入口（与常规 Focusing 共用）
+        _t0 = time.time()
+        score = self.scorer.score(image)
+        _t_score = time.time() - _t0
 
-        # 4. 记录历史
+        # 3. 记录历史
         self._z_history.append(z)
-        self._metric_history.append(concentration)
+        self._metric_history.append(score)
 
-        return -concentration  # 取负值，因为 PeakFinder 默认最小化
+        print(
+            f"[PCHIP-Time] eval #{len(self._z_history)} z={z / unit_mm:+.4f}mm | "
+            f"recon={_t_prop * 1000:7.1f}ms | field={_t_field * 1000:6.1f}ms | "
+            f"score={_t_score * 1000:6.1f}ms | "
+            f"total={(_t_prop + _t_field + _t_score) * 1000:7.1f}ms"
+        )
+
+        return -score  # 取负值，因为 PeakFinder 默认最小化
 
     def run(self) -> Tuple[np.ndarray, float]:
         """
@@ -624,12 +650,20 @@ class FastFocusPCHIP:
         start_time = time.time()
         optimal_z = finder.find_optimum()
         search_time = time.time() - start_time
+        print(
+            f"[PCHIP-Time] search loop: {search_time:.3f}s, "
+            f"evals={finder.eval_count}, "
+            f"avg={search_time / max(1, finder.eval_count) * 1000:.1f}ms/eval"
+        )
 
         # 在最优 z 处做最终重建（小尺寸）
+        _t0 = time.time()
         self._optimal_z = optimal_z
         self._optimal_image = self._angular_spectrum_propagate(optimal_z)
+        print(f"[PCHIP-Time] final reconstruct: {time.time() - _t0:.3f}s")
 
         # 归一化到 0-255
+        _t0 = time.time()
         abs_v = np.abs(self._optimal_image)
         if abs_v.max() > abs_v.min():
             normalized = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
@@ -641,10 +675,12 @@ class FastFocusPCHIP:
         full_size = (self._N_full, self._M_full)
         self._optimal_image_full = cv2.resize(self._optimal_image, full_size,
                                                interpolation=cv2.INTER_LINEAR)
+        print(f"[PCHIP-Time] normalize + resize: {time.time() - _t0:.3f}s")
 
         # Sobolev H¹ 特征图（仅在 sobolev_h1 模式下生成）
         self._sobolev_image_full = None
         if self.focus_field == 'sobolev_h1':
+            _t0 = time.time()
             score_img = self._propagate_for_score(optimal_z)
             abs_v = np.abs(score_img)
             if abs_v.max() > abs_v.min():
@@ -654,22 +690,23 @@ class FastFocusPCHIP:
             sobolev_small = (norm * 255).astype(np.uint8)
             self._sobolev_image_full = cv2.resize(sobolev_small, full_size,
                                                    interpolation=cv2.INTER_LINEAR)
+            print(f"[PCHIP-Time] sobolev image: {time.time() - _t0:.3f}s")
 
-        # RCF 边缘响应图（最优 z 处）
+        # 边缘响应图（仅 Edge 评分生成，最优 z 处）
         self._rcf_edge_map_full = None
-        score_img = self._propagate_for_score(optimal_z)
-        abs_v = np.abs(score_img)
-        if abs_v.max() > abs_v.min():
-            norm = (abs_v - abs_v.min()) / (abs_v.max() - abs_v.min())
-        else:
-            norm = abs_v
-        _, edge_map = self._rcf_predict_single((norm * 255).astype(np.uint8))
-        edge_uint8 = (edge_map * 255).astype(np.uint8)
-        self._rcf_edge_map_full = cv2.resize(edge_uint8, full_size,
-                                              interpolation=cv2.INTER_LINEAR)
+        if self.scorer.uses_edge_model:
+            _t0 = time.time()
+            score_img = self._propagate_for_score(optimal_z)
+            _, edge_uint8 = self.scorer.score_with_edge(score_img)
+            if edge_uint8 is not None:
+                self._rcf_edge_map_full = cv2.resize(edge_uint8, full_size,
+                                                      interpolation=cv2.INTER_LINEAR)
+            print(f"[PCHIP-Time] edge map: {time.time() - _t0:.3f}s")
 
         # 分数-z 优化曲线
+        _t0 = time.time()
         self._score_curve_image = self._plot_score_curve()
+        print(f"[PCHIP-Time] score curve plot: {time.time() - _t0:.3f}s")
 
         # 状态信息
         self._hologram.status_msg = (
@@ -709,7 +746,7 @@ class FastFocusPCHIP:
         ax.set_xlim(self.z_start * 1e6, self.z_end * 1e6)
         ax.set_xlabel('z (um)')
         ax.set_ylabel('Focus Score')
-        ax.set_title('PCHIP Focus Score vs z')
+        ax.set_title(f'PCHIP {self.score_method} Focus Score vs z')
         ax.legend(fontsize=8)
         ax.grid(True, alpha=0.3)
         fig.tight_layout()
@@ -737,6 +774,7 @@ class FastFocusPCHIP_GPU(FastFocusPCHIP):
 
     def _precompute_frequency(self):
         """预计算频域网格（GPU），做低频裁剪加速。torch 版本。"""
+        _t0 = time.time()
         scale = self.k_size
         M_full, N_full = self.spectrum.shape
         M_crop = M_full // scale
@@ -761,6 +799,7 @@ class FastFocusPCHIP_GPU(FastFocusPCHIP):
         # 保存全尺寸信息用于最终输出
         self._M_full = M_full
         self._N_full = N_full
+        print(f"[PCHIP-Time] GPU frequency precompute: {time.time() - _t0:.3f}s")
 
     def _propagate_complex(self, z: float) -> np.ndarray:
         """GPU 角谱传播，返回复振幅场 U（torch 计算后转回 CPU numpy complex）。
@@ -768,6 +807,7 @@ class FastFocusPCHIP_GPU(FastFocusPCHIP):
         振幅图(_angular_spectrum_propagate)与打分图(_propagate_for_score)均复用
         基类 numpy 逻辑，分别取 |U| 与 Sobolev 变换；Sobolev 仅在打分时使用。
         """
+        _t0 = time.time()
         wavelength = self.wavelength
         # 传播函数（角谱传递函数）：exp(1j*(2π/λ*z - π*λ*z*f²))
         H = torch.exp(1j * (2 * torch.pi / wavelength * z
@@ -775,8 +815,17 @@ class FastFocusPCHIP_GPU(FastFocusPCHIP):
 
         A = H * self.spectrum_gpu
         U = torch.fft.ifft2(torch.fft.ifftshift(A))
+        torch.cuda.synchronize()
+        _t_compute = time.time() - _t0
 
-        return U.detach().cpu().numpy()
+        _t0 = time.time()
+        out = U.detach().cpu().numpy()
+        _t_transfer = time.time() - _t0
+        print(
+            f"[PCHIP-Time] GPU propagate: compute={_t_compute * 1000:7.1f}ms "
+            f"| d2h={_t_transfer * 1000:6.1f}ms"
+        )
+        return out
 
     # '''---------------- CuPy 备份版本（保留以备需要时切换）----------------
     # 注意：cupy 与 torch 不可混用，会导致堆内存损坏 (0xC0000374)。
