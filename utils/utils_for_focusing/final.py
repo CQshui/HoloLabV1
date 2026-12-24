@@ -23,6 +23,7 @@ from utils.utils_for_focusing.rcf.rcf_predict import calculate_brightness_concen
 from utils.utils_for_focusing.sort.kalman_trace_iou_center import Kalman_tracker, Sort
 from utils.utils_for_focusing.yoloV8.yolo import YOLO
 from utils.utils_for_focusing.rcf.data_loader import convert_to_rgb, prepare_image_PIL
+from utils.fft_scale import scaled_dimension
 from utils.utils_for_focusing.rcf.models.RCF import RCF
 
 
@@ -75,7 +76,8 @@ class RCFLoader(data.Dataset):
         # img_ori = np.array(self.stack_ori[index], dtype=np.float32)
 
         img = convert_to_rgb(img)  # 确保图像是RGB格式
-        img = cv2.resize(img, (img.shape[1] // self.k_size, img.shape[0] // self.k_size),
+        img = cv2.resize(img, (scaled_dimension(img.shape[1], self.k_size),
+                               scaled_dimension(img.shape[0], self.k_size)),
                          interpolation=cv2.INTER_NEAREST)
         # img = cv2.resize(img, (224, 224),
         #                  interpolation=cv2.INTER_NEAREST)

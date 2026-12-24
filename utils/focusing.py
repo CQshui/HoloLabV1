@@ -38,6 +38,7 @@ from utils.utils_for_focusing.final import RCFLoader, rcf_predict, rcf_predict_V
 from utils.utils_for_focusing.rcf.data_loader import prepare_image_PIL, convert_to_rgb
 
 from utils.fast_focus import FastFocusPCHIP, FastFocusPCHIP_GPU
+from utils.fft_scale import normalize_rcf_scale, scaled_dimension, scaled_shape
 from utils.fast_focus_multi import MultiFocusPCHIP, MultiFocusPCHIP_GPU
 from utils.focus_score import (
     ParticleFocusScorer,
@@ -134,7 +135,8 @@ class get_dataset():
         # img_ori = np.array(self.stack_ori[index], dtype=np.float32)
 
         img = convert_to_rgb(img)  # 确保图像是RGB格式
-        img = cv2.resize(img, (img.shape[1] // self.k_size, img.shape[0] // self.k_size),
+        img = cv2.resize(img, (scaled_dimension(img.shape[1], self.k_size),
+                               scaled_dimension(img.shape[0], self.k_size)),
                          interpolation=cv2.INTER_NEAREST)
         # img = cv2.resize(img, (224, 224),
         #                  interpolation=cv2.INTER_NEAREST)
@@ -192,8 +194,8 @@ class Focusing:
             else:
                 # ★ 下采样 stack（AI/RCF 用，低分辨模式下也供 stack_full 复用）—— 先建
                 _t = time.time()
-                scale = config.focusing['rcf_scale']
-                h_small, w_small = h_full // scale, w_full // scale
+                scale = normalize_rcf_scale(config.focusing['rcf_scale'])
+                h_small, w_small = scaled_shape(h_full, w_full, scale)
                 _reconstruction_list_small = [
                     cv2.resize(img, (w_small, h_small), interpolation=cv2.INTER_LINEAR)
                     for img in _reconstruction_list
@@ -251,7 +253,8 @@ class Focusing:
             os.path.abspath(self.rcfModel_path) if self.rcfModel_path else '',
             str(self.device),
         )
-        self.rcf_scale      = config.focusing['rcf_scale']      # 用于rcf图像缩放
+        self.rcf_scale      = normalize_rcf_scale(
+            config.focusing['rcf_scale'])                       # 用于rcf图像缩放
         # ★ 融合工作缩放，与 rcf_scale 解耦。默认 1 = 原分辨率；
         #   若内存/速度吃紧，可在 config.focusing 里加 'focus_scale': 2 或 3
         self.focus_scale    = config.focusing.get('focus_scale', 1)
@@ -640,8 +643,8 @@ class Focusing:
                 particle = cv2.cvtColor(particle, cv2.COLOR_BGR2GRAY) if particle.shape[2] == 3 else particle[:, :, 0]
             particle = particle.astype(np.uint8)
             # 坐标和颗粒放大到原图分辨率
-            l2, t2 = max(0, left * s), max(0, top * s)
-            r2, b2 = min(cw, right * s), min(ch, bottom * s)
+            l2, t2 = max(0, int(round(left * s))), max(0, int(round(top * s)))
+            r2, b2 = min(cw, int(round(right * s))), min(ch, int(round(bottom * s)))
             if r2 <= l2 or b2 <= t2:
                 continue
             particle_fit = cv2.resize(particle, (r2 - l2, b2 - t2), interpolation=cv2.INTER_LINEAR)
@@ -1320,9 +1323,9 @@ def batch_Focusing_with_bar(config):
         stack_arr = np.stack(stack_list, axis=2).astype(np.float32)
         Focus.stack_full = stack_arr
         # ★ rcf_scale 下采样 stack（AI/RCF 用）
-        scale = config.focusing['rcf_scale']
+        scale = normalize_rcf_scale(config.focusing['rcf_scale'])
         h_full, w_full = stack_arr.shape[:2]
-        h_small, w_small = h_full // scale, w_full // scale
+        h_small, w_small = scaled_shape(h_full, w_full, scale)
         Focus.stack = np.stack([
             cv2.resize(stack_arr[:, :, i], (w_small, h_small), interpolation=cv2.INTER_LINEAR)
             for i in range(stack_arr.shape[2])

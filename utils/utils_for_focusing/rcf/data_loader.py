@@ -4,6 +4,7 @@ from os.path import join, abspath, splitext, split, isdir, isfile
 from PIL import Image
 import numpy as np
 import cv2
+from utils.fft_scale import scaled_dimension
 
 
 def prepare_image_PIL(im):
@@ -99,6 +100,11 @@ class BSDS_RCFLoader(data.Dataset):
             img = np.array(Image.open(join(self.root, self.namelist[index])), dtype=np.float32)
             img = convert_to_rgb(img)  # 确保图像是RGB格式
             # img = img.resize((img.width // 10, img.height // 10), Image.Resampling.LANCZOS)  # 缩小四倍
-            img = cv2.resize(img, (img.shape[1] // self.k_size, img.shape[0] // self.k_size), interpolation=cv2.INTER_NEAREST)
+            img = cv2.resize(
+                img,
+                (scaled_dimension(img.shape[1], self.k_size),
+                 scaled_dimension(img.shape[0], self.k_size)),
+                interpolation=cv2.INTER_NEAREST,
+            )
             img = prepare_image_PIL(img)
             return img, self.namelist[index]

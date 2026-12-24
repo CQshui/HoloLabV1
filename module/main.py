@@ -2869,6 +2869,11 @@ class MainWindow(QMainWindow):
                 "value": ffm_conf.get("shape_bucketing", True),
                 "name": "Bucket & Prewarm Edge Shapes (CUDA)"
             },
+            "fast_focus_multi.edge_max_bucket": {
+                "type": "input",
+                "value": str(ffm_conf.get("edge_max_bucket", "0")),
+                "name": "Edge Bucket Cap (0=Off)"
+            },
             "fast_focus_multi.focus_field": {
                 "type": "combo",
                 "value": ffm_conf.get("focus_field", "amplitude"),

@@ -1,6 +1,7 @@
 from module.hologram import Hologram
 from utils.mock_data import MockData
 from common.constants import unit_cm, unit_mm, unit_um, unit_nm
+from utils.fft_scale import resample_spectrum_center
 
 import os
 import cv2
@@ -146,13 +147,7 @@ class Reconstruction_():
     def _precompute_wavefront(self):
         """预计算波前，并对频谱做低频裁剪以实现缩小重建"""
         scale = self.rcf_scale
-        M_full, N_full = self.spectrum.shape
-        # 裁剪频谱中心低频区域（等效于缩小空间域图像）
-        M_crop = M_full // scale
-        N_crop = N_full // scale
-        M_start = (M_full - M_crop) // 2
-        N_start = (N_full - N_crop) // 2
-        self.spectrum_cropped = self.spectrum[M_start:M_start + M_crop, N_start:N_start + N_crop]
+        self.spectrum_cropped = resample_spectrum_center(self.spectrum, scale)
         # 缩小后的像素尺寸
         self.pixel_size_scaled = self.pixel_size * scale
         # 波前（从裁剪后的频谱逆变换）
@@ -425,11 +420,7 @@ class Reconstruction():
         # 对频谱做低频裁剪以加速重建
         scale = self.rcf_scale
         M_full, N_full = self.spectrum.shape
-        M_crop = M_full // scale
-        N_crop = N_full // scale
-        M_start = (M_full - M_crop) // 2
-        N_start = (N_full - N_crop) // 2
-        self.spectrum_cropped = self.spectrum[M_start:M_start + M_crop, N_start:N_start + N_crop]
+        self.spectrum_cropped = resample_spectrum_center(self.spectrum, scale)
         self.pixel_size_scaled = self.pixel_size * scale
 
         # 保存全尺寸信息用于最终 resize

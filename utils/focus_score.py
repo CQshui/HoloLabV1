@@ -24,6 +24,18 @@ DEFAULT_SCORE_METHOD = 'Edge'
 # cuDNN initialization or CUDA Graph capture on the first PCHIP evaluation.
 EDGE_SHAPE_BUCKETS = (64, 96, 128, 160, 192, 224, 256, 288, 320, 360)
 
+
+def get_edge_bucket_shapes(limit: int = 0) -> Tuple[int, ...]:
+    """Return bucket sizes, optionally capped for faster/lower-accuracy scoring."""
+    try:
+        cap = int(limit or 0)
+    except (TypeError, ValueError):
+        cap = 0
+    if cap <= 0:
+        return EDGE_SHAPE_BUCKETS
+    filtered = tuple(size for size in EDGE_SHAPE_BUCKETS if size <= cap)
+    return filtered if filtered else (EDGE_SHAPE_BUCKETS[0],)
+
 _SCORE_ALIASES = {
     'edge': 'Edge',
     'rcf': 'Edge',
@@ -335,18 +347,25 @@ class ParticleFocusScorer:
         left = pad_x // 2
         right = pad_x - left
         if pad_y or pad_x:
-            try:
-                padded = np.pad(
-                    resized,
-                    ((top, bottom), (left, right)),
-                    mode='reflect',
+            if (max(top, bottom) < resized.shape[0]
+                    and max(left, right) < resized.shape[1]):
+                padded = cv2.copyMakeBorder(
+                    resized, top, bottom, left, right,
+                    cv2.BORDER_REFLECT_101,
                 )
-            except ValueError:
-                padded = np.pad(
-                    resized,
-                    ((top, bottom), (left, right)),
-                    mode='edge',
-                )
+            else:
+                try:
+                    padded = np.pad(
+                        resized,
+                        ((top, bottom), (left, right)),
+                        mode='reflect',
+                    )
+                except ValueError:
+                    padded = np.pad(
+                        resized,
+                        ((top, bottom), (left, right)),
+                        mode='edge',
+                    )
         else:
             padded = resized
 
@@ -397,10 +416,9 @@ class ParticleFocusScorer:
 
     def _fill_edge_bgr(self, img_gray: np.ndarray,
                        out: np.ndarray) -> np.ndarray:
-        gray_f = img_gray.astype(np.float32, copy=False)
-        gray_f64 = gray_f.astype(np.float64)
+        gray_f64 = img_gray.astype(np.float64)
         for channel, mean in enumerate(self._BGR_MEAN):
-            out[channel] = gray_f64 - mean
+            np.subtract(gray_f64, mean, out=out[channel], casting='unsafe')
         return out
 
     def _prepare_edge_input(self, image, normalize_to_uint8: bool = True,

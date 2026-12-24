@@ -439,8 +439,8 @@ class DLEP(nn.Module):
 
         return results
 
-    def forward_last(self, x):
-        """Return only the fused output; mathematically identical to forward(x)[-1]."""
+    def _forward_raw(self, x):
+        """Raw fused edge logits->sigmoid without the border mask."""
         f1 = self.conv1(x)
         f2 = self.conv2(f1)
         f3 = self.conv3(f2)
@@ -462,8 +462,19 @@ class DLEP(nn.Module):
 
         fused = torch.cat([s1_up, s2_up, s3_up, s4_up, s5_up], dim=1)
         output = self.fusion(fused)
-        border_mask = self.create_border_mask(img_H, img_W, border_size=20, device=x.device)
-        return torch.sigmoid(output / self.temperature) * border_mask
+        return torch.sigmoid(output / self.temperature)
+
+    def forward_last(self, x):
+        """Return only the fused output; mathematically identical to forward(x)[-1]."""
+        jit_raw = self.__dict__.get('_jit_raw_forward')
+        if callable(jit_raw):
+            raw = jit_raw(x)
+        else:
+            raw = self._forward_raw(x)
+        border_mask = self.create_border_mask(
+            x.shape[2], x.shape[3], border_size=20, device=x.device
+        )
+        return raw * border_mask
 
 class DLEPLite(nn.Module):
     """Student_113328 with BatchNorm"""

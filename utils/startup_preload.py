@@ -14,9 +14,14 @@ import numpy as np
 import torch
 
 from utils.focus_score import (
-    EDGE_SHAPE_BUCKETS,
     ParticleFocusScorer,
+    get_edge_bucket_shapes,
     normalize_score_method,
+)
+from utils.fft_scale import (
+    GPU_BATCH_COMPLEX_ELEMENTS,
+    normalize_rcf_scale,
+    scaled_shape,
 )
 from utils.utils_for_focusing.rcf.models.model_loader import (
     get_selected_focus_model,
@@ -152,12 +157,10 @@ def _warmup_fft_cache(
         return
 
     height, width = image_shape
-    scale = max(
-        1,
-        int((getattr(config, "focusing", {}) or {}).get("rcf_scale", 8)),
+    scale = normalize_rcf_scale(
+        (getattr(config, "focusing", {}) or {}).get("rcf_scale", 8)
     )
-    crop_h = max(1, height // scale)
-    crop_w = max(1, width // scale)
+    crop_h, crop_w = scaled_shape(height, width, scale)
 
     with torch.inference_mode():
         # Match Spectrum.Get_Spectrum's real uint8 -> complex64 conversion
@@ -226,6 +229,11 @@ def _warmup_fft_cache(
                 max_batch = max(
                     8, int(work.get("initial_global_planes", 5))
                 )
+                plane_elems = max(1, crop_h * crop_w)
+                chunk_planes = max(
+                    1, GPU_BATCH_COMPLEX_ELEMENTS // plane_elems
+                )
+                max_batch = min(max_batch, chunk_planes)
                 batch_sizes = range(max_batch, 0, -1)
             else:
                 batch_sizes = (1,)
@@ -235,6 +243,7 @@ def _warmup_fft_cache(
             spec_2d = torch.as_tensor(
                 host_spec_crop, device=device, dtype=torch.complex64
             )
+            spec_unshifted = torch.fft.ifftshift(spec_2d, dim=(-2, -1))
             fft_squa = torch.zeros(
                 (crop_h, crop_w), device=device, dtype=torch.float32
             )
@@ -256,12 +265,9 @@ def _warmup_fft_cache(
                     transfer_batch = torch.polar(
                         phase_ones.expand_as(phase), phase
                     )
-                    field = transfer_batch * spec_2d[None, :, :]
-                    shifted_field = torch.fft.ifftshift(
-                        field, dim=(-2, -1)
-                    )
+                    field = transfer_batch * spec_unshifted[None, :, :]
                     propagated_batch = torch.fft.ifft2(
-                        shifted_field, dim=(-2, -1)
+                        field, dim=(-2, -1)
                     )
                     amplitude_batch = torch.abs(propagated_batch)
                     if not warmed_yolo_norm:
@@ -293,9 +299,10 @@ def _warmup_fft_cache(
                     warmed_d2h = True
                 del (
                     z_tensor, phase, transfer_batch, field,
-                    shifted_field, propagated_batch, amplitude_batch,
+                    propagated_batch, amplitude_batch,
                 )
-            del host_spec_crop, spec_2d, fft_squa, phase_base, phase_ones
+            del (host_spec_crop, spec_2d, spec_unshifted, fft_squa,
+                 phase_base, phase_ones)
     torch.cuda.synchronize(device)
 
 
@@ -352,12 +359,10 @@ def _preload_yolo(
     # and interpolation plans are ready before the first image arrives.
     if image_shape is not None:
         height, width = image_shape
-        scale = max(
-            1,
-            int((getattr(config, "focusing", {}) or {}).get("rcf_scale", 8)),
+        scale = normalize_rcf_scale(
+            (getattr(config, "focusing", {}) or {}).get("rcf_scale", 8)
         )
-        test_h = max(1, height // scale)
-        test_w = max(1, width // scale)
+        test_h, test_w = scaled_shape(height, width, scale)
     else:
         test_h, test_w = 640, 640
     planes = max(1, int(work.get("initial_global_planes", 5)))
@@ -414,7 +419,11 @@ def _preload_edge_model(
             method="Edge",
             device=device,
             edge_model=edge_model,
-            bucket_shapes=EDGE_SHAPE_BUCKETS,
+            bucket_shapes=get_edge_bucket_shapes(
+                (getattr(config, "fast_focus_multi", {}) or {}).get(
+                    "edge_max_bucket", 0
+                )
+            ),
         )
         warmed = scorer.prewarm_edge_shapes(batch_sizes=(1,))
     _notify(

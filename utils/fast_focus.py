@@ -38,6 +38,7 @@ from utils.utils_for_focusing.rcf.models.model_loader import (
     resolve_focus_model_path,
 )
 from utils.focus_score import ParticleFocusScorer, normalize_score_method
+from utils.fft_scale import normalize_rcf_scale, resample_spectrum_center
 
 
 # ====================================================================
@@ -406,7 +407,7 @@ class FastFocusPCHIP:
         self.z_end = config.fast_focus['z_end'] * unit_mm
         self.max_evals = config.fast_focus['max_evals']
         self.initial_points_factor = config.fast_focus['initial_points_factor']
-        self.k_size = k_size
+        self.k_size = normalize_rcf_scale(k_size)
 
         # 重建场送入 RCF 的形式：'amplitude'(传统振幅|O|) 或 'sobolev_h1'(复振幅梯度)
         # sobolev_h1: √((1-γ)|O|² + γ|∇O|²)，由 O=A·e^{iφ} ⇒ |∇O|²=(∇A)²+(A∇φ)²，
@@ -478,12 +479,8 @@ class FastFocusPCHIP:
         scale = self.k_size
         M_full, N_full = self.spectrum.shape
 
-        # 裁剪频谱中心低频区域
-        M_crop = M_full // scale
-        N_crop = N_full // scale
-        M_start = (M_full - M_crop) // 2
-        N_start = (N_full - N_crop) // 2
-        self.spectrum_cropped = self.spectrum[M_start:M_start + M_crop, N_start:N_start + N_crop]
+        # 频谱中心裁剪（缩小）或零填充（放大）
+        self.spectrum_cropped = resample_spectrum_center(self.spectrum, scale)
         self.pixel_size_scaled = self.pixel_size * scale
 
         # 波前（从裁剪后的频谱逆变换得到）
@@ -777,13 +774,9 @@ class FastFocusPCHIP_GPU(FastFocusPCHIP):
         _t0 = time.time()
         scale = self.k_size
         M_full, N_full = self.spectrum.shape
-        M_crop = M_full // scale
-        N_crop = N_full // scale
-        M_start = (M_full - M_crop) // 2
-        N_start = (N_full - N_crop) // 2
 
-        # 频谱裁剪 + 移到 GPU
-        spectrum_cropped = self.spectrum[M_start:M_start + M_crop, N_start:N_start + N_crop]
+        # 频谱中心裁剪（缩小）或零填充（放大）+ 移到 GPU
+        spectrum_cropped = resample_spectrum_center(self.spectrum, scale)
         self.spectrum_gpu = torch.as_tensor(spectrum_cropped, device=self.device, dtype=torch.complex64)
         self.wavefront_gpu = torch.fft.ifft2(torch.fft.ifftshift(self.spectrum_gpu))
 

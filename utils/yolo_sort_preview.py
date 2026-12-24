@@ -12,6 +12,7 @@ from typing import Dict, List, Tuple
 from utils.utils_for_focusing.sort.kalman_trace_iou_center import Sort
 from utils.utils_for_focusing.yoloV8.yolo import YOLO
 from common.timing import timer_start, timer_print
+from utils.fft_scale import scaled_dimension
 
 
 # 颜色池: 不同 track_id 分配不同颜色 (BGR)
@@ -78,7 +79,8 @@ def run_yolo_sort_preview(
         for z in z_list:
             img = _to_uint8(plane_images[z])
             h, w = img.shape[:2]
-            img_small = cv2.resize(img, (w // rcf_scale, h // rcf_scale),
+            img_small = cv2.resize(img, (scaled_dimension(w, rcf_scale),
+                                          scaled_dimension(h, rcf_scale)),
                                    interpolation=cv2.INTER_LINEAR)
             plane_images_scaled[z] = img_small
             if img_small.ndim == 2:

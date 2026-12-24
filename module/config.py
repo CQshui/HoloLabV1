@@ -165,7 +165,7 @@ class HoloConfig:
         'dlep_model_path'   : r'E:\Projects\HoloLabV1\models/focusing/dlep.pth',
         'rcf_model_path'    : r'E:\Projects\HoloLabV1\models/focusing/rcf_edge_detection.pth',
         'microedge_model_path': r'E:\Projects\HoloLabV1\models/focusing/micro_edge_small.pth',
-        'rcf_scale'         : 8,  # rcf所处理图像的缩放倍率，图像原尺寸要/scale
+        'rcf_scale'         : 8,  # rcf处理尺寸=原尺寸/scale；>1缩小，<1在频谱中心补零放大
         'min_particle_area' : 1600,  # AI+Wavelet/Gradient: bbox最小面积(px²)，小于此值的颗粒不贴入聚焦图
         'device'            : 'cuda',
         'device_list'       : ['cuda', 'cpu'],
@@ -201,6 +201,7 @@ class HoloConfig:
         'convergence_threshold'     : 1e-6, # 原 ParticlePeakFinder 的归一化收敛阈值
         'crop_margin'               : 20,   # 局部裁剪边距（像素）
         'shape_bucketing'           : True, # 固定尺寸桶 + 启动预热（CUDA 下避免新形状首次推理卡顿）
+        'edge_max_bucket'           : 0,    # 0=关闭；限制边缘评分输入桶上限以换取速度（可能改变 z）
         'focus_field'               : 'amplitude', # 重建场送入RCF的形式：amplitude 或 sobolev_h1
         'focus_field_list'          : ['amplitude', 'sobolev_h1'],
         'gamma'                     : 0.99,        # Sobolev H¹ 参数：0→纯|O|，1→纯|∇O|
